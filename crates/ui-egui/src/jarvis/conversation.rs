@@ -6,6 +6,14 @@ fn trim_intro(mut s: &str) -> &str {
     for _ in 0..4 {
         let next = [
             "я хочу чтобы ты ",
+            "нужно ",
+            "надо ",
+            "давай сначала ",
+            "сначала ",
+            "там ",
+            "теперь ",
+            "first of all ",
+            "now ",
             "я хочу ",
             "хочу ",
             "можешь пожалуйста ",
@@ -33,6 +41,19 @@ fn clause(text: &str) -> Option<Intent> {
     }
     let n = normalize(text);
     let s = trim_intro(&n);
+    if s != n
+        && let Some(i) = parse_single(s)
+    {
+        return Some(i);
+    }
+    // A destructive request must have matched a complete target above. Never
+    // "repair" conflicting pronouns by stripping them and retrying deletion.
+    if s.split_whitespace()
+        .next()
+        .is_some_and(|w| matches!(w, "удали" | "удалить" | "убери" | "убрать" | "сотри" | "стереть" | "delete" | "remove" | "clear" | "ripple"))
+    {
+        return None;
+    }
     // Keep named clips opaque: e.g. a title containing “then” is not a command separator.
     if s.contains("по имени ") || s.contains("named ") {
         return parse_single(s);
@@ -154,39 +175,174 @@ fn clause(text: &str) -> Option<Intent> {
     }
     Some(intent)
 }
+// A VAD pause need not produce punctuation. Split at a second verb only when
+// the preceding words already form a complete command (not "on clip 2 ...").
+fn action(word: &str) -> bool {
+    matches!(
+        word,
+        "выдели"
+            | "выделить"
+            | "выбери"
+            | "выбрать"
+            | "удали"
+            | "удалить"
+            | "убери"
+            | "убрать"
+            | "сотри"
+            | "стереть"
+            | "подвинь"
+            | "подвинуть"
+            | "перемести"
+            | "переместить"
+            | "передвинь"
+            | "передвинуть"
+            | "поставь"
+            | "поставить"
+            | "переставь"
+            | "переставить"
+            | "помести"
+            | "поместить"
+            | "перенеси"
+            | "перенести"
+            | "сдвинуть"
+            | "сдвинь"
+            | "перейди"
+            | "перейти"
+            | "сдвинься"
+            | "сдвинуться"
+            | "переместись"
+            | "переместиться"
+            | "прыгни"
+            | "разрежь"
+            | "раздели"
+            | "разделить"
+            | "разрезать"
+            | "сделай"
+            | "сделать"
+            | "сократи"
+            | "обрежь"
+            | "уменьши"
+            | "уменьшить"
+            | "увеличь"
+            | "увеличить"
+            | "понизь"
+            | "повысь"
+            | "добавь"
+            | "добавить"
+            | "наложи"
+            | "накинь"
+            | "установи"
+            | "select"
+            | "highlight"
+            | "choose"
+            | "delete"
+            | "remove"
+            | "clear"
+            | "move"
+            | "put"
+            | "make"
+            | "shift"
+            | "place"
+            | "go"
+            | "jump"
+            | "seek"
+            | "split"
+            | "trim"
+            | "set"
+            | "decrease"
+            | "increase"
+            | "reduce"
+            | "lower"
+            | "raise"
+            | "apply"
+            | "add"
+    )
+}
+
+fn clauses(text: &str) -> Option<Vec<Intent>> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while let Some(&word) = words.get(i) {
+        let next = words.get(i + 1).copied();
+        let sep = match (word, next) {
+            ("после", Some("чего" | "этого"))
+            | ("after", Some("that"))
+            | ("и" | "а", Some("потом" | "затем" | "дальше" | "теперь"))
+            | ("and", Some("then")) => 2,
+            ("затем" | "потом" | "дальше" | "далее" | "then" | "afterwards", _) => 1,
+            ("и" | "а" | "and", Some(next)) if action(next) || matches!(next, "там" | "now" | "please" | "пожалуйста") => 1,
+            ("там" | "теперь" | "now", Some(next)) if action(next) && i > start => 1,
+            _ => 0,
+        };
+        if sep > 0 {
+            parts.push(clause(&words.get(start..i)?.join(" "))?);
+            i += sep;
+            start = i;
+        } else {
+            if i > start
+                && (action(word) || (word == "на" && matches!(words.get(i + 1..i + 3), Some(["его" | "ее", "место"] | ["место", "него" | "нее"]))))
+                && (word != "place" || next.is_some())
+                && let Some(previous) = clause(&words.get(start..i)?.join(" "))
+                // A marker may have a free-form title such as "delete clip 3".
+                // Only an explicit connector may end a marker command.
+                && previous.id != "markers.add"
+            {
+                parts.push(previous);
+                start = i;
+            }
+            i += 1;
+        }
+        if parts.len() >= 16 {
+            return None;
+        }
+    }
+    parts.push(clause(&words.get(start..)?.join(" "))?);
+    Some(parts)
+}
+
 pub(super) fn parse(text: &str) -> Option<Intent> {
-    if text.chars().count() > 512 {
+    if text.chars().count() > 512 || text.replace('%', " percent ").chars().count() > 512 {
         return None;
     }
     let n = normalize(text);
-    if n.split_whitespace().any(|w| matches!(w, "не" | "нет" | "not" | "dont" | "don't" | "never" | "нельзя")) {
+    if n.split_whitespace().any(|w| matches!(w, "не" | "нет" | "not" | "dont" | "don't" | "never" | "нельзя" | "отмена" | "никаких" | "никогда"))
+        || n.contains("don t ")
+        || n.starts_with("no ")
+    {
         return None;
     }
-    // Preserve punctuation/numeric rejection in the single-command parser.
-    if text.chars().zip(text.chars().skip(1)).any(|(a, b)| matches!(a, '-' | '−') && b.is_ascii_digit()) {
-        return None;
+    // Do not turn a minus or a fractional clip number into an ordinal.
+    let mut chars = text.chars().peekable();
+    let mut digit = false;
+    while let Some(c) = chars.next() {
+        if matches!(c, '-' | '−') && chars.clone().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit())
+            || digit && matches!(c, '.' | ',' | '/' | ':') && chars.peek().is_some_and(char::is_ascii_digit)
+        {
+            return None;
+        }
+        digit = c.is_ascii_digit();
     }
     if n.contains("по имени ") || n.contains("named ") {
         return clause(text);
     }
-    let mut split = n.clone();
-    for sep in
-        [" после чего ", " после этого ", " и затем ", " а затем ", " и потом ", " а потом ", " затем ", " потом ", " and then ", " after that ", " then "]
-    {
-        split = split.replace(sep, " | ");
+    let mut intents = clauses(&n)?;
+    if intents.len() == 1 {
+        let i = intents.pop()?;
+        return (i.params.get("position").and_then(|v| v.as_str()) != Some("deleted")).then_some(i);
     }
-    let parts: Vec<_> = split.split(" | ").collect();
-    if parts.len() == 1 {
-        return clause(text);
-    }
-    if parts.len() > 16 {
-        return None;
-    }
+    let mut selected = false;
+    let mut deleted = false;
+    let mut lost_selection = false;
     let mut steps = Vec::new();
-    for part in parts {
-        let mut intent = clause(part.trim())?;
-        if intent.id == "edit.rippleDelete" {
-            intent.id = "voice.rippleDelete";
+    for mut intent in intents {
+        if matches!(intent.id, "edit.clear" | "edit.rippleDelete") {
+            if !selected {
+                return None;
+            }
+            intent.params = json!({"selected":true,"ripple":intent.id=="edit.rippleDelete"});
+            intent.id = "voice.deleteClip";
         }
         if !filmcraft_engine::voice_edit::plan_command_allowed(intent.id) {
             return None;
@@ -195,6 +351,29 @@ pub(super) fn parse(text: &str) -> Option<Intent> {
             && let Some(target) = intent.params.get("target").filter(|t| t.as_object().is_some_and(|o| !o.is_empty()))
         {
             steps.push(json!({"id":"voice.selectClip","params":{"target":target}}));
+            selected = true;
+        }
+        if matches!(intent.id, "voice.selectClip" | "timeline.selectNextClip" | "timeline.selectPrevClip" | "timeline.selectClipAtPlayhead") {
+            selected = true;
+        }
+        if selected {
+            lost_selection = false;
+        }
+        if intent.id == "voice.deleteClip" {
+            if !selected {
+                return None;
+            }
+            selected = false;
+            lost_selection = true;
+            deleted = intent.params.get("ripple").and_then(|v| v.as_bool()) != Some(true);
+        } else if lost_selection && intent.id.starts_with("voice.") && intent.id != "voice.adjustmentLayer" {
+            // "delete it, split it" must never retarget the playhead.
+            return None;
+        } else if intent.id == "voice.reorder" {
+            if intent.params.get("position").and_then(|v| v.as_str()) == Some("deleted") && !deleted {
+                return None;
+            }
+            deleted = false;
         }
         steps.push(json!({"id":intent.id,"params":intent.params}));
     }
@@ -206,6 +385,164 @@ pub(super) fn parse(text: &str) -> Option<Intent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jarvis_spoken_chain_edits_the_original_clip_and_undo_restores_the_demo() {
+        let mut session = filmcraft_engine::Session::default();
+        session.execute("file.openDemoProject", json!({})).unwrap();
+        let before = session.project.clone();
+        let q = session.active_sequence().unwrap().clone();
+        let second = &q.video_tracks[0].items[1];
+        let third = &q.video_tracks[0].items[2];
+        for phrase in [
+            "сдвинуть кадр на второй, там выделить второй клип, удалить его, подвинуть на место него третий",
+            "сдвинься на второй кадр, выдели второй клип, удали его, подвинь на его место третий",
+            "go to the second frame, select the second clip, delete it and move the third one in its place",
+            "delete clip 2 v1 then move clip 3 in its place",
+        ] {
+            let intent = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            session.execute(intent.id, intent.params).unwrap_or_else(|e| panic!("{phrase}: {e}"));
+            let q = session.active_sequence().unwrap();
+            assert_eq!(q.find_item(third.id).unwrap().1.start, second.start, "{phrase}");
+            assert!(q.find_item(second.id).is_none());
+            session.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(session.project, before);
+        }
+    }
+
+    #[test]
+    fn jarvis_chain_mutations_are_bounded_and_do_not_panic() {
+        for phrase in ["выбери 2-й клип, удали его, на его место поставь третий", "go to frame 10000 then select clip 42 on v2 then remove it"]
+        {
+            for i in 0..phrase.len() {
+                let mut bytes = phrase.as_bytes().to_vec();
+                bytes[i] ^= 1 << (i % 8);
+                for input in [&bytes[..], &phrase.as_bytes()[..i]] {
+                    let text = String::from_utf8_lossy(input);
+                    assert!(std::panic::catch_unwind(|| parse(&text)).is_ok(), "{text}");
+                }
+            }
+        }
+        for phrase in ["выдели 1 клип и ".repeat(18), format!("delete clip {}", "9".repeat(513))] {
+            assert!(parse(&phrase).is_none());
+        }
+    }
+
+    #[test]
+    fn jarvis_frame_delete_replace_bilingual_and_unpunctuated() {
+        for phrase in [
+            "сдвинься на второй кадр, выдели второй клип, удали его, подвинь на его место третий",
+            "сдвинуть кадр на второй, там выделить второй клип, удалить его, подвинуть на место него третий",
+            "перейди на 2-й кадр выбери клип номер два убери его поставь третий клип на его место",
+            "перейди на второй кадр затем выдели второй клип, удали его, на его место поставь третий клип",
+            "go to the second frame, select the second clip, delete it and move the third one in its place",
+            "move the playhead to frame 2 then select clip 2 then remove it then put clip 3 there",
+        ] {
+            let i = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            assert_eq!(i.id, "voice.plan", "{phrase}");
+            let steps = i.params["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 5, "{phrase}: {steps:?}");
+            assert_eq!(steps[0], json!({"id":"playhead.set","params":{"frame":1}}));
+            assert_eq!(steps[1]["params"]["target"]["ordinal"], 2);
+            assert_eq!(steps[2]["id"], "voice.deleteClip");
+            assert_eq!(steps[3]["params"]["target"]["ordinal"], 3);
+            assert_eq!(steps[4]["params"]["position"], "deleted");
+        }
+    }
+
+    #[test]
+    fn jarvis_explicit_ordinals_and_positions() {
+        for (phrase, id, n) in [
+            ("удали двадцать пятый клип", "voice.deleteClip", 25),
+            ("выдели 11-й клип", "voice.selectClip", 11),
+            ("select the twenty third clip", "voice.selectClip", 23),
+            ("удали клип номер 10000", "voice.deleteClip", 10000),
+            ("delete the 42nd clip", "voice.deleteClip", 42),
+            ("переставь сорок второй клип на третье место", "voice.reorder", 42),
+            ("move clip 19 to position 3", "voice.reorder", 19),
+            ("move the 42nd clip to third place", "voice.reorder", 42),
+            ("двенадцатый клип сделай третьим", "voice.reorder", 12),
+        ] {
+            let i = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            assert_eq!(i.id, id, "{phrase}");
+            assert_eq!(i.params["target"]["ordinal"], n, "{phrase}");
+            if id == "voice.reorder" {
+                assert_eq!(i.params["position"], 3, "{phrase}");
+            }
+        }
+        for n in 1..=1000 {
+            for phrase in [format!("удали клип номер {n}"), format!("delete clip number {n}")] {
+                let i = parse(&phrase).unwrap();
+                assert_eq!(i.id, "voice.deleteClip");
+                assert_eq!(i.params["target"]["ordinal"], n);
+            }
+        }
+    }
+
+    #[test]
+    fn jarvis_marker_titles_cannot_become_implicit_edits() {
+        for (phrase, title) in [
+            ("add marker delete clip 3", "delete clip 3"),
+            ("добавь маркер удали второй клип", "удали второй клип"),
+            ("set marker review remove clip 4", "review remove clip 4"),
+        ] {
+            let i = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            assert_eq!(i.id, "markers.add", "{phrase}");
+            assert_eq!(i.params["name"], title, "{phrase}");
+        }
+        let i = parse("add marker then delete clip 3").unwrap();
+        assert_eq!(i.id, "voice.plan");
+        assert_eq!(i.params["steps"][2]["id"], "voice.deleteClip");
+    }
+
+    #[test]
+    fn jarvis_incomplete_and_conflicting_track_references_are_rejected() {
+        for phrase in [
+            "удали второй клип на дорожке",
+            "удали второй клип на",
+            "удали второй клип на видео",
+            "delete clip 2 on track",
+            "delete clip 2 on track number",
+            "delete second audio clip on V1",
+            "удали второй видео клип на a1",
+            "удали второй аудио клип на второй видеодорожке",
+            "select clip 1 then delete second video clip on audio track 2",
+        ] {
+            assert!(parse(phrase).is_none(), "{phrase}");
+        }
+        for phrase in ["delete second audio clip on track A1", "delete clip 2 on audio track number 1", "удали второй клип на первой аудиодорожке"]
+        {
+            let i = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            assert_eq!(i.params["target"], json!({"ordinal":2,"kind":"audio","track":1}), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn jarvis_invalid_or_incomplete_timeline_edits_never_run_a_prefix() {
+        for phrase in [
+            "удали клип номер 0",
+            "выдели 2-й клип и не удаляй его",
+            "удали 2,5 клипа",
+            "удали 1 2 клип",
+            "удали 2 клип на v2 на v3",
+            "удали 2 клип под курсором",
+            "удали его и второй клип",
+            "удали его третий клип",
+            "выбери первый клип, удали его со сдвигом, уменьши его масштаб на 20 процентов",
+            "delete clip 5 and do not delete clip 7",
+            "delete the 11st clip",
+            "перейди на минус второй кадр",
+            "удали клип номер - 42",
+            "delete clip 18446744073709551616",
+            "удали первый клип и сделай что нибудь",
+            "выдели второй клип, поставь на его место третий",
+            "удали второй клип, разрежь его пополам",
+            "delete clip 2 then move clip 3 in its place then export everything",
+            "подвинь на его место третий",
+        ] {
+            assert!(parse(phrase).is_none(), "{phrase}");
+        }
+    }
+
     #[test]
     fn jarvis_conversation_variants_and_chains() {
         for text in [

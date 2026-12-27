@@ -6,11 +6,25 @@ use web_time::Instant;
 
 pub enum Event {
     Ready,
+    Interpretation(Result<String, String>),
     SpeechFinished(Result<(), String>),
     Transcript(String, Instant),
     Error(String),
 }
 pub trait VoiceHost {
+    fn select_provider(&mut self, _provider: &str, _wake_name: &str) {}
+    fn local_installed(&self) -> bool {
+        false
+    }
+    fn install(&mut self) -> Result<(), String> {
+        Err("Local speech requires the desktop app".into())
+    }
+    fn installation(&mut self) -> Option<Result<u8, String>> {
+        None
+    }
+    fn interpret(&mut self, _text: &str) -> Result<(), String> {
+        Err("OpenAI requires the desktop app".into())
+    }
     fn has_key(&self) -> bool;
     fn save_key(&mut self, key: &str) -> Result<(), String>;
     fn start(&mut self) -> Result<(), String>;
@@ -29,6 +43,13 @@ pub struct Jarvis {
     pub ready: bool,
     key: String,
     command_search: String,
+    probe: String,
+    config: filmcraft_engine::settings::JarvisPrefs,
+    installing: Option<u8>,
+    install_message: String,
+    unmatched: Option<String>,
+    approval: Option<review::Approval>,
+    thinking: Option<review::Context>,
     pub feedback: String,
     armed: Option<Instant>,
     pending: Option<dialogue::Pending>,
@@ -55,9 +76,12 @@ impl Jarvis {
         self.ready = false;
         self.armed = None;
         self.pending = None;
+        self.approval = None;
+        self.thinking = None;
+        self.unmatched = None;
         self.speaking = false;
     }
-    pub fn toggle(&mut self) {
+    pub fn toggle(&mut self, prefs: &filmcraft_engine::settings::JarvisPrefs) {
         if self.active {
             self.stop();
             self.feedback = i18n::t("Microphone off").into();
@@ -67,23 +91,67 @@ impl Jarvis {
             self.feedback = i18n::t("Voice control requires the desktop app").into();
             return;
         };
-        if !host.has_key() {
-            self.feedback = i18n::t("Set the ElevenLabs API key in Settings → Jarvis").into();
-            return;
-        }
+        self.config = prefs.clone();
+        host.select_provider(&prefs.provider, prefs.wake_name.trim());
         match host.start() {
             Ok(()) => {
                 self.active = true;
                 self.ready = false;
                 self.armed = None;
-                self.feedback = i18n::t("Connecting to ElevenLabs…").into();
+                self.feedback = i18n::t("Starting speech recognition…").into();
             }
-            Err(e) => self.feedback = e,
+            Err(e) => self.feedback = i18n::t(&e).into(),
         }
     }
 }
 
 mod dialogue;
+mod options;
+mod review;
+/// Resolve a phrase without microphone, cloud access or changes to the timeline.
+pub fn preview_command(phrase: &str) -> Option<serde_json::Value> {
+    if phrase.len() > 2048 {
+        return None;
+    }
+    parse(phrase).map(|i| serde_json::json!({"id":i.id,"params":i.params}))
+}
+fn wake(name: &str, text: &str) -> Option<String> {
+    if name.is_empty() || matches!(normalize(name).as_str(), "джарвис" | "jarvis") {
+        return addressed(text);
+    }
+    let wanted = normalize(name);
+    let s = text.to_lowercase().replace('ё', "е");
+    let trim = |c: char| !c.is_alphanumeric() && c != '-' && c != '−';
+    let rest = s.trim_start_matches(trim);
+    for skip in [false, true] {
+        let mut tail = rest;
+        if skip {
+            let end = tail.find(|c: char| !c.is_alphanumeric())?;
+            if !matches!(tail.get(..end)?, "эй" | "hey" | "окей" | "okay") {
+                break;
+            }
+            tail = tail.get(end..)?.trim_start_matches(trim);
+        }
+        let mut tokens = wanted.split_whitespace().peekable();
+        let mut matched = false;
+        while let Some(word) = tokens.next() {
+            let Some(after) = tail.strip_prefix(word) else { break };
+            if after.starts_with(char::is_alphanumeric) {
+                break;
+            }
+            if tokens.peek().is_none() {
+                matched = true;
+                tail = after.trim_start_matches(trim);
+                break;
+            }
+            tail = after.trim_start_matches(|c: char| !c.is_alphanumeric());
+        }
+        if matched {
+            return Some(tail.to_string());
+        }
+    }
+    None
+}
 mod grammar;
 mod workflows;
 #[cfg(test)]
@@ -165,11 +233,12 @@ fn addressed(text: &str) -> Option<String> {
             rest = tail;
             continue;
         }
-        return matches!(first, "джарвис" | "джервис" | "жарвис" | "jarvis" | "jarves" | "джарвес" | "джавис" | "джарвиз").then(|| tail.to_string());
+        return matches!(first, "джарвис" | "джервис" | "жарвис" | "jarvis" | "jarves" | "джарвес" | "джарис" | "джавис" | "джарвиз").then(|| tail.to_string());
     }
     None
 }
 fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
+    j.unmatched = None;
     if !j.active || text.chars().count() > 512 {
         return None;
     }
@@ -186,7 +255,7 @@ fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
     if at.elapsed() > Duration::from_secs(3) {
         return None;
     }
-    let phrase = if let Some(rest) = addressed(text) {
+    let phrase = if let Some(rest) = wake(&j.config.wake_name, text) {
         j.armed = None;
         if rest.is_empty() {
             j.armed = Some(at);
@@ -199,6 +268,9 @@ fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
         return None;
     };
     let result = parse(&phrase);
+    if result.is_none() && j.config.interpret {
+        j.unmatched = Some(phrase);
+    }
     j.feedback = format!(
         "{text} — {}",
         i18n::t(if result.is_some() {
@@ -210,20 +282,23 @@ fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
     result
 }
 pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if !app.session.prefs.jarvis.enabled && app.jarvis.active {
+    options::progress(app, ctx);
+    if (!app.session.prefs.jarvis.enabled || app.session.prefs.jarvis != app.jarvis.config) && app.jarvis.active {
         app.jarvis.stop();
     }
     if app.jarvis.active {
         ctx.request_repaint_after(Duration::from_millis(50));
+        review::show(app, ctx);
         for _ in 0..8 {
             let event = app.jarvis.host.as_mut().and_then(|h| h.poll());
             match event {
+                Some(Event::Interpretation(result)) => review::receive(app, result),
                 Some(Event::Ready) => {
                     app.jarvis.ready = true;
                     if let Some(p) = app.jarvis.pending.as_mut() {
                         app.jarvis.feedback = p.prompt.clone();
                     } else {
-                        app.jarvis.feedback = i18n::t("Listening for Jarvis…").into();
+                        app.jarvis.feedback = format!("{} · {}", i18n::t("Listening"), options::name(&app.jarvis.config.wake_name));
                     }
                 }
                 Some(Event::SpeechFinished(result)) => {
@@ -242,19 +317,34 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     // External sound previews are untrusted audio, not editing instructions.
                     // Keep stop available, but ignore other speech until the preview tail clears.
                     if (app.soundpad.previewing || app.soundpad.preview_tail.is_some_and(|t| t.elapsed() < Duration::from_secs(3)))
-                        && !addressed(&text).and_then(|s| parse(&s)).is_some_and(|i| matches!(i.id, "soundpad.stop" | "jarvis.pause" | "jarvis.stop"))
+                        && !wake(&app.jarvis.config.wake_name, &text)
+                            .and_then(|s| parse(&s))
+                            .is_some_and(|i| matches!(i.id, "soundpad.stop" | "jarvis.pause" | "jarvis.stop"))
                     {
+                        continue;
+                    }
+                    if review::answer(app, ctx, &text, at) {
                         continue;
                     }
                     let previous_feedback = app.jarvis.feedback.clone();
                     if let Some(intent) = final_command(&mut app.jarvis, &text, at) {
                         app.jarvis.cancel_speech();
+                        if app.jarvis.config.verify_chains && intent.id == "voice.plan" {
+                            review::propose(app, text, intent);
+                            continue;
+                        }
                         let result = execute(app, ctx, &intent);
                         if let Err(e) = result {
                             app.jarvis.feedback = format!("{text} — {e}");
                         } else if intent.id != "jarvis.askShake" {
                             app.jarvis.feedback = format!("{text} — {}", i18n::t("Command executed"));
                         }
+                    }
+                    if let Some(phrase) = app.jarvis.unmatched.take()
+                        && app.ui.settings.is_none()
+                        && app.dialog.is_none()
+                    {
+                        review::ask(app, &phrase);
                     }
                     if app.jarvis.feedback != previous_feedback {
                         app.status(app.jarvis.feedback.clone());
@@ -266,6 +356,8 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
     if app.ui.settings.is_none() {
         app.jarvis.clear_key_draft();
+        app.jarvis.probe.clear();
+        app.shorts.key.clear();
     }
 }
 
@@ -286,6 +378,9 @@ fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Resu
         && !matches!(intent.id, "jarvis.stop" | "jarvis.pause" | "jarvis.cancel")
     {
         return Err(i18n::t("Close the dialog before using editor voice commands").into());
+    }
+    if matches!(intent.id, "file.newProject" | "file.openDemoProject") && app.session.is_dirty() {
+        return Err(i18n::t("Save the current project before creating or replacing it.").into());
     }
     match intent.id {
         id if id.starts_with("jarvis.shorts")
@@ -386,20 +481,10 @@ pub fn settings_page(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut ser
         app.auto.add("settings.jarvis.enabled", rect, "Enable Jarvis");
         ui.label(i18n::t("Enable Jarvis"));
     });
-    ui.label(i18n::t("When disabled, the Jarvis button is hidden and voice control stops."));
-    ui.add_space(12.0);
-    ui.label("ElevenLabs · Scribe v2 Realtime");
-    ui.add_space(12.0);
-    shared_key_ui(app, ui);
-    ui.add_space(12.0);
-    ui.separator();
-    ui.label(i18n::t("Use the Jarvis button in the header to turn voice control on or off."));
-    ui.label(i18n::t("While enabled, microphone audio is sent to ElevenLabs. Russian and English are detected automatically."));
-    ui.add_space(12.0);
-    ui.label(i18n::t("Say Jarvis, then a command. Select clips before copy, cut or delete. Split cuts at the playhead."));
-    ui.label(i18n::t("Voice examples: forward 10 frames; speed 50 percent; louder 3 db; lock track video 1."));
-    ui.label(i18n::t("Menu commands also accept their English or Russian menu name. Dialogs still require manual input."));
-    let r = ui.add(egui::TextEdit::singleline(&mut app.jarvis.command_search).hint_text(i18n::t("Search voice commands")));
+    options::show(app, ui, values);
+    let registry = grammar::catalog();
+    ui.label(format!("{} · {}     {} · {}", i18n::t("Voice actions"), registry.entries.len(), i18n::t("Exact phrases"), registry.phrase_count));
+    let r = ui.add(egui::TextEdit::singleline(&mut app.jarvis.command_search).char_limit(512).hint_text(i18n::t("Search voice commands")));
     app.auto.add("jarvis.commandSearch", r.rect, "Search voice commands");
     let query = normalize(&app.jarvis.command_search);
     egui::ScrollArea::vertical().id_salt("jarvis.commands").max_height(200.0).show(ui, |ui| {
@@ -456,11 +541,20 @@ pub fn settings_page(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut ser
             }
         }
         ui.separator();
-        for entry in grammar::catalog() {
-            let text = entry.phrases.join(" • ");
-            if query.is_empty() || text.contains(&query) {
-                ui.label(text);
-            }
+        let prefix = if i18n::current() == i18n::Language::Ru { "команда" } else { "command" };
+        let term = grammar::button_name(&query).unwrap_or(&query);
+        for entry in &registry.entries {
+            let by_id = entry.search_id.contains(term);
+            let visible = |s: &&String| by_id || s.contains(term);
+            let mut matching = entry.phrases.iter().filter(visible);
+            let Some(first) = matching.next() else { continue };
+            let preview = if by_id { entry.preferred(i18n::current()).unwrap_or(first) } else { first };
+            egui::CollapsingHeader::new(format!("{prefix} {preview}")).id_salt(("jarvis.commands", entry.id)).show(ui, |ui| {
+                ui.weak(entry.id);
+                for phrase in entry.phrases.iter().filter(visible) {
+                    ui.label(format!("{prefix} {phrase}"));
+                }
+            });
         }
     });
 }
@@ -681,6 +775,26 @@ mod workflow_tests {
             assert_eq!(serde_json::to_value(&voice.ui).unwrap(), serde_json::to_value(&direct.ui).unwrap(), "{phrase}");
         }
     }
+    #[test]
+    fn spoken_panel_commands_follow_editor_routes_and_preserve_dirty_projects() {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        execute(&mut app, &ctx, &parse("покажи панель история").unwrap()).unwrap();
+        assert_eq!(app.ui.focused, crate::dock::PanelKind::History);
+        execute(&mut app, &ctx, &parse("close the history panel").unwrap()).unwrap();
+        assert!(!app.ui.dock.contains(crate::dock::PanelKind::History));
+        let height = app.ui.timeline.video_track_h;
+        execute(&mut app, &ctx, &parse("make video tracks taller").unwrap()).unwrap();
+        assert!(app.ui.timeline.video_track_h > height);
+        app.session.execute("markers.add", json!({})).unwrap();
+        assert!(app.session.is_dirty());
+        let before = app.session.project.clone();
+        for phrase in ["новый проект", "command file new project", "command file new demo project"] {
+            assert!(execute(&mut app, &ctx, &parse(phrase).unwrap()).is_err());
+            assert_eq!(before, app.session.project);
+        }
+    }
+
     #[test]
     fn spoken_show_keeps_an_existing_panel_open() {
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());

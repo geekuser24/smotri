@@ -1,4 +1,8 @@
-//! Native Jarvis adapter: Keychain, bounded microphone capture and Scribe v2 Realtime.
+//! Native voice control. Only the selected recognizer receives microphone audio.
+mod audio;
+mod cloud;
+mod interpret;
+mod local;
 use base64::Engine as _;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use filmcraft_ui_egui::jarvis::{Event, VoiceHost};
@@ -13,6 +17,10 @@ use tungstenite::{Message, client::IntoClientRequest, stream::MaybeTlsStream};
 
 pub struct NativeVoice {
     key: String,
+    provider: String,
+    wake_name: String,
+    install: Option<Receiver<Result<u8, String>>>,
+    thinking: Option<Receiver<Result<String, String>>>,
     stop: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<TcpStream>>>,
     events: Option<Receiver<Event>>,
@@ -23,6 +31,10 @@ impl NativeVoice {
     pub fn new() -> Self {
         let saved = crate::credentials::load(false);
         Self {
+            provider: String::new(),
+            wake_name: String::new(),
+            install: None,
+            thinking: None,
             key: saved.or_else(|| std::env::var("ELEVENLABS_API_KEY").ok()).unwrap_or_default(),
             stop: Arc::new(AtomicBool::new(true)),
             socket: Arc::default(),
@@ -45,21 +57,91 @@ impl VoiceHost for NativeVoice {
         self.key = key;
         Ok(())
     }
+    fn local_installed(&self) -> bool {
+        local::installed()
+    }
+    fn install(&mut self) -> Result<(), String> {
+        if self.install.is_some() {
+            return Err("Download in progress".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(104);
+        std::thread::Builder::new()
+            .name("Jarvis model installation".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    local::install(|n| {
+                        let _ = tx.try_send(Ok(n));
+                    })
+                }))
+                .unwrap_or_else(|_| Err("Model installation failed".into()));
+                if let Err(e) = result {
+                    let _ = tx.try_send(Err(e));
+                }
+            })
+            .map_err(|_| "Could not start model installation")?;
+        self.install = Some(rx);
+        Ok(())
+    }
+    fn installation(&mut self) -> Option<Result<u8, String>> {
+        let rx = self.install.as_ref()?;
+        let e = match rx.try_recv() {
+            Ok(n) => n,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Model installation interrupted".into()),
+            Err(mpsc::TryRecvError::Empty) => return None,
+        };
+        if !matches!(e, Ok(0..=99)) {
+            self.install = None
+        }
+        Some(e)
+    }
+    fn interpret(&mut self, text: &str) -> Result<(), String> {
+        if self.thinking.is_some() {
+            return Err("Waiting for OpenAI".into());
+        }
+        let text = text.to_string();
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("Jarvis phrase".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| interpret::interpret(&text)).unwrap_or_else(|_| Err("Could not interpret the phrase".into()));
+                let _ = tx.try_send(result);
+            })
+            .map_err(|_| "Could not start interpretation")?;
+        self.thinking = Some(rx);
+        Ok(())
+    }
+    fn select_provider(&mut self, provider: &str, wake_name: &str) {
+        self.wake_name = wake_name.to_owned();
+        self.provider = provider.to_string();
+    }
     fn start(&mut self) -> Result<(), String> {
         self.stop();
-        if self.key.is_empty() {
-            return Err("Enter an ElevenLabs API key first".into());
+        let provider = match self.provider.as_str() {
+            "auto" if self.has_key() => "eleven",
+            "auto" => "local",
+            s => s,
         }
+        .to_owned();
+        let key = match provider.as_str() {
+            "eleven" if self.has_key() => self.key.clone(),
+            "eleven" => return Err("Set the ElevenLabs API key in Settings → Jarvis".into()),
+            "local" if local::installed() => String::new(),
+            "local" => return Err("Install Whisper base in Settings → Jarvis".into()),
+            "live" | "gpt" | "whisper" => crate::credentials::load(true).ok_or("Set the OpenAI API key in Settings → Jarvis")?,
+            _ => return Err("Unknown speech provider".into()),
+        };
+        self.provider = provider.clone();
+        let wake_name = self.wake_name.clone();
         self.stop = Arc::new(AtomicBool::new(false));
         self.socket = Arc::default();
         let stop = self.stop.clone();
         let socket = self.socket.clone();
-        let key = self.key.clone();
+
         let (tx, rx) = mpsc::sync_channel(16);
         std::thread::Builder::new()
             .name("Jarvis Scribe".into())
             .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(key, &stop, &socket, &tx)));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&provider, &wake_name, key, &stop, &socket, &tx)));
                 if !stop.load(Ordering::Acquire) {
                     let error = match outcome {
                         Ok(Err(e)) => e,
@@ -75,6 +157,7 @@ impl VoiceHost for NativeVoice {
         Ok(())
     }
     fn stop(&mut self) {
+        self.thinking = None;
         self.speech_cancel.store(true, Ordering::Release);
         self.speech = None;
         self.stop.store(true, Ordering::Release);
@@ -88,6 +171,9 @@ impl VoiceHost for NativeVoice {
         self.speech = None;
     }
     fn speak(&mut self, text: &str) -> Result<(), String> {
+        if self.provider != "eleven" {
+            return Err("Voice replies require ElevenLabs mode".into());
+        }
         self.cancel_speech();
         self.speech_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.speech_cancel.clone();
@@ -106,6 +192,20 @@ impl VoiceHost for NativeVoice {
         Ok(())
     }
     fn poll(&mut self) -> Option<Event> {
+        if self.stop.load(Ordering::Acquire) {
+            return self.poll_microphone();
+        }
+        if let Some(rx) = self.thinking.as_ref() {
+            let result = match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("OpenAI worker disconnected".into())),
+                Err(_) => None,
+            };
+            if let Some(v) = result {
+                self.thinking = None;
+                return Some(Event::Interpretation(v));
+            }
+        }
         if let Some(rx) = self.speech.as_ref() {
             let result = match rx.try_recv() {
                 Ok(r) => r,
@@ -203,7 +303,14 @@ where
     )
     .map_err(|e| format!("Microphone: {e}"))
 }
-fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpStream>>>, events: &SyncSender<Event>) -> Result<(), String> {
+fn run(
+    provider: &str,
+    wake_name: &str,
+    key: String,
+    stop: &Arc<AtomicBool>,
+    socket_slot: &Arc<Mutex<Option<TcpStream>>>,
+    events: &SyncSender<Event>,
+) -> Result<(), String> {
     // The capture device is opened only after an explicit toggle, never during app initialization.
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or("No microphone found")?;
@@ -225,14 +332,26 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let _ = rustls_rustcrypto::provider().install_default();
-    let url = format!(
-        "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_{rate}&commit_strategy=vad&vad_silence_threshold_secs=0.5&secondary_languages=ru&secondary_languages=en&include_timestamps=false"
-    );
-    let mut request = url.into_client_request().map_err(|_| "Invalid Scribe endpoint")?;
-    request.headers_mut().insert("xi-api-key", key.parse().map_err(|_| "Invalid API key format")?);
+    if !matches!(provider, "live" | "eleven") {
+        return audio::phrases(&device, &config, format, stop, events, audio::Source { provider, key: &key, wake_name });
+    }
+    let live = provider == "live";
+    let domain = if live { "api.openai.com" } else { "api.elevenlabs.io" };
+    let url = if live {
+        "wss://api.openai.com/v1/realtime?intent=transcription".into()
+    } else {
+        format!(
+            "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_{rate}&commit_strategy=vad&vad_silence_threshold_secs=0.85&include_timestamps=false"
+        )
+    };
+    let mut request = url.into_client_request().map_err(|_| "Invalid speech endpoint")?;
+    let (name, value) = if live { ("Authorization", format!("Bearer {key}")) } else { ("xi-api-key", key.clone()) };
+    let mut header = tungstenite::http::HeaderValue::from_str(&value).map_err(|_| "Invalid API key format")?;
+    header.set_sensitive(true);
+    request.headers_mut().insert(name, header);
     drop(key);
     let mut tcp = None;
-    for addr in ("api.elevenlabs.io", 443).to_socket_addrs().map_err(|_| "Cannot resolve ElevenLabs; check your connection")?.take(4) {
+    for addr in (domain, 443).to_socket_addrs().map_err(|_| "Cannot resolve speech provider; check your connection")?.take(4) {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -241,7 +360,7 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
             break;
         }
     }
-    let tcp = tcp.ok_or("Cannot connect to ElevenLabs")?;
+    let tcp = tcp.ok_or("Cannot connect to speech provider")?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     tcp.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     *socket_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone().map_err(|e| e.to_string())?);
@@ -255,7 +374,7 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
         {
             return "ElevenLabs is unavailable in this network region";
         }
-        "ElevenLabs connection rejected; check the API key, Scribe access and connection"
+        if live { "OpenAI connection rejected. Check API key and Realtime access." } else { "ElevenLabs connection rejected. Check API key and Scribe access." }
     })?;
     match ws.get_mut() {
         MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(Some(Duration::from_millis(30))),
@@ -263,7 +382,11 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
         _ => return Err("Unsupported TLS transport".into()),
     }
     .map_err(|e| e.to_string())?;
-    let (audio_tx, audio_rx) = mpsc::sync_channel(20);
+    if live {
+        ws.send(Message::Text(cloud::configure().to_string().into())).map_err(|_| "Cannot configure OpenAI")?;
+    }
+    let mut turns = cloud::Live::default();
+    let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(20);
     let failed = Arc::new(AtomicBool::new(false));
     let mut stream = None;
     let mut audio_tx = Some(audio_tx);
@@ -273,6 +396,7 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
         if failed.load(Ordering::Acquire) {
             return Err("Microphone disconnected or audio queue overflowed; voice mode stopped".into());
         }
+        turns.check()?;
         for _ in 0..4 {
             let Ok(audio) = audio_rx.try_recv() else {
                 break;
@@ -280,35 +404,50 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let msg = serde_json::json!({"message_type":"input_audio_chunk","audio_base_64":base64::engine::general_purpose::STANDARD.encode(audio),"sample_rate":rate,"commit":false});
-            ws.send(Message::Text(msg.to_string().into())).map_err(|_| "Scribe audio upload failed")?;
             last_audio = Instant::now();
+            let (msg, commit) = if live {
+                let Some(packet) = turns.detector.push(audio::convert(&audio, rate, 24000)?)? else { continue };
+                (serde_json::json!({"type":"input_audio_buffer.append","audio":base64::engine::general_purpose::STANDARD.encode(packet.audio)}), packet.end)
+            } else {
+                (
+                    serde_json::json!({"message_type":"input_audio_chunk","audio_base_64":base64::engine::general_purpose::STANDARD.encode(audio),"sample_rate":rate,"commit":false}),
+                    false,
+                )
+            };
+            ws.send(Message::Text(msg.to_string().into())).map_err(|_| "Voice audio upload failed")?;
+            if commit {
+                turns.commit()?;
+                ws.send(Message::Text(serde_json::json!({"type":"input_audio_buffer.commit"}).to_string().into())).map_err(|_| "Cannot commit OpenAI audio")?;
+            }
         }
         if stream.is_none() && connected.elapsed() > Duration::from_secs(12) {
-            return Err("Scribe session timed out".into());
+            return Err("Speech session timed out".into());
         }
         if stream.is_some() && last_audio.elapsed() > Duration::from_secs(5) {
             return Err("Microphone stopped providing audio".into());
         }
         match ws.read() {
             Ok(Message::Text(text)) => {
-                let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "Invalid Scribe response")?;
-                let kind = value.get("message_type").and_then(|v| v.as_str()).unwrap_or("");
+                let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "Invalid speech response")?;
+                let kind = if live {
+                    turns.receive(&value, events)?;
+                    if value["type"] != "session.updated" {
+                        continue;
+                    }
+                    if value.pointer("/session/audio/input/transcription/model").and_then(|m| m.as_str()) != Some("gpt-live-transcribe") {
+                        return Err("Unexpected OpenAI session model".into());
+                    }
+                    "session_started"
+                } else {
+                    value.get("message_type").and_then(|v| v.as_str()).unwrap_or("")
+                };
                 match kind {
                     "session_started" if stream.is_none() => {
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
                         let tx = audio_tx.take().ok_or("Microphone already started")?;
-                        let mic = match format {
-                            cpal::SampleFormat::F32 => input_stream::<f32>(&device, &config, tx, failed.clone(), stop.clone()),
-                            cpal::SampleFormat::I16 => input_stream::<i16>(&device, &config, tx, failed.clone(), stop.clone()),
-                            cpal::SampleFormat::I32 => input_stream::<i32>(&device, &config, tx, failed.clone(), stop.clone()),
-                            cpal::SampleFormat::U16 => input_stream::<u16>(&device, &config, tx, failed.clone(), stop.clone()),
-                            cpal::SampleFormat::F64 => input_stream::<f64>(&device, &config, tx, failed.clone(), stop.clone()),
-                            _ => Err("Unsupported microphone sample format".into()),
-                        }?;
-                        mic.play().map_err(|e| format!("Cannot start microphone: {e}"))?;
+                        let mic = audio::microphone(&device, &config, format, tx, &failed, stop)?;
                         stream = Some(mic);
                         last_audio = Instant::now();
                         events.try_send(Event::Ready).map_err(|_| "Jarvis event queue unavailable")?;
@@ -325,10 +464,10 @@ fn run(key: String, stop: &Arc<AtomicBool>, socket_slot: &Arc<Mutex<Option<TcpSt
                     _ => {}
                 }
             }
-            Ok(Message::Close(_)) => return Err("ElevenLabs closed the session; click Jarvis to reconnect".into()),
+            Ok(Message::Close(_)) => return Err("Speech session closed. Click to reconnect.".into()),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => return Err("Scribe connection interrupted".into()),
+            Err(_) => return Err("Speech connection interrupted".into()),
         }
     }
     drop(stream);
@@ -343,6 +482,10 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let (_speech_tx, speech_rx) = mpsc::sync_channel(1);
         let mut host = NativeVoice {
+            provider: String::new(),
+            wake_name: String::new(),
+            install: None,
+            thinking: None,
             key: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             socket: Arc::default(),

@@ -1,136 +1,202 @@
 # Jarvis voice control (desktop)
 
-Click **Jarvis** in the top-right header (replacing the Discord shortcut) to toggle voice
-control. Configure the key in **Settings → Jarvis**, alongside Appearance and Audio Hardware.
-The header button only toggles voice mode; it has no settings popup. If no key is configured,
-it displays a hint directing you to Settings.
-The existing Discord Help menu link remains available.
+## Get started
 
-On macOS the ElevenLabs API key is stored in Keychain under `Smotri.Jarvis.ElevenLabs` (with automatic fallback to the old FilmCraft entry),
-account `api-key`. Enter a replacement in Settings → Jarvis and click OK to save it;
-Cancel discards the draft. The page shows whether a key is already configured without
-revealing it. On other desktop platforms it is session-only; `ELEVENLABS_API_KEY` is
-also accepted. Keys are never serialized into projects, preferences or control-channel
-inspection. Voice mode is off at every launch. Stopping closes the socket, cancels the
-microphone worker and discards pending transcripts. A failed connection stops the mode;
-reconnection requires another click.
+1. Open **Settings → Jarvis** and choose **Speech recognition**. To work offline, select
+   **Local · Whisper base**, click **Install Whisper base** while online (about 293 MB),
+   and leave **Use OpenAI for unrecognized requests** off. Use **Verify and repair**
+   if the model files are missing or damaged. Local recognition requires a build with
+   the `whisper` feature, enabled by default in the desktop app.
+2. Keep the default **Jarvis** / **Джарвис** or set **Wake name**. A custom name
+   replaces the default and appears on the header button. Use up to four words and
+   32 characters, with letters, digits, spaces, hyphens or straight apostrophes.
+   **Reset name** restores the default.
+3. Try **Test a phrase without making changes** with or without the wake name.
+   The preview uses the local grammar. It neither records audio nor contacts a service.
+   A match shows the intended actions. Timeline edits still require an active
+   sequence, suitable clips and unlocked tracks.
+4. Save with **OK**, click the top-right button and wait for **Listening**.
+   Try “Jarvis, next frame” or «Джарвис, следующий кадр». With a custom name,
+   say that name instead, for example «Алиса, следующий кадр».
+5. Click the button again or say “Jarvis, stop listening” / «Джарвис, выключись».
+   Listening starts off at every launch. Changing Jarvis preferences stops the current
+   session. Click again to start with the new settings. Clearing **Enable Jarvis**
+   also hides the button and blocks activation until re-enabled.
 
-While enabled, microphone audio is streamed to ElevenLabs using the authenticated
-[Scribe v2 Realtime WebSocket API](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime),
-`scribe_v2_realtime`, mono 16-bit PCM at the device's supported rate. Normal ElevenLabs
-usage charges and data handling apply. Server VAD commits at 0.5 seconds of silence;
-language is auto-detected with Russian and English as secondary languages, independently
-of the interface language. Partial, edited and timestamp transcripts never execute commands.
-No recordings or full conversation transcripts are saved locally.
+## Recognition and privacy
 
-Say **Джарвис** or **Jarvis** followed by one command. A standalone wake word arms only the
-next final segment for four seconds. Supported wake variants include джервис / жарвис.
-Commands accept polite fillers, common synonyms and one transcription typo in a long word;
-ambiguous phrases, negatives and compound commands are ignored. Final segments delayed
-more than three seconds in the UI queue are discarded.
+| Setting | What the app does while listening |
+| --- | --- |
+| Automatic (`auto`, default) | Uses ElevenLabs when an ElevenLabs key is available, otherwise local Whisper. It does not switch services after a connection error. |
+| Local · Whisper base (`local`) | Recognizes microphone speech on this computer using the verified model cache. Language detection favors Russian and English. No API key is needed. |
+| ElevenLabs · Scribe v2 Realtime (`eleven`) | Streams microphone audio to ElevenLabs. A server-detected pause of about 0.85 seconds ends a turn. This mode also supports spoken shake questions. |
+| OpenAI · GPT Live Transcribe (`live`) | Streams detected speech to OpenAI and commits each turn after a pause. Completed transcripts are processed in speech order. |
+| OpenAI · GPT Transcribe (`gpt`) or OpenAI · Whisper 1 (`whisper`) | Sends each detected phrase to OpenAI as an in-memory WAV after a pause. Both choices require a network connection. |
 
-The Settings → Jarvis page contains a searchable command reference (`jarvis.commandSearch`).
-Say «Джарвис, команды» / “Jarvis, voice commands” to open it; «закрой диалог» / “close dialog”
-discards and closes Preferences or a clip settings dialog. Other dialogs use their own Cancel button.
+**The wake name is checked after transcription.** Cloud recognizers can receive speech
+without the wake name. Use headphones to avoid accidental commands from timeline audio.
+Local and OpenAI modes use about 0.9 seconds of quiet to end a phrase and cap each turn
+at about 28 seconds. In local and file-based modes, wait for the result before speaking
+again. A short buffer preserves follow-up speech. A backlog stops recognition. After a connection failure,
+check the selected service, key and quota, then click the header button to reconnect.
 
-118 curated actions cover editing, selection, transport, markers, tools, panels, workspaces,
-clip settings, tracks, saving and export. Examples (always preceded by the wake word):
+The recognition setting controls the microphone. Batch clip/timeline transcription,
+speech-protected cleanup, duplicate detection, online searches and Vertical Videos
+can still use their own network services. Cloud requests can incur charges.
 
-- «выдели клип под курсором», «следующий клип», «выдели все», «сними выделение»;
-  “select clip at playhead”, “select next clip”, “select all”, “deselect all”.
-- «разрежь», «разрежь все дорожки», «скопируй», «вырежи», «вставь со сдвигом»,
-  «удали со сдвигом», «отмени»; “split”, “split all tracks”, “copy”, “cut”, “paste insert”,
-  “ripple delete”, “undo”. Cut means clipboard Cut; split means Add Edit.
-- «в начало», «в конец», «следующая склейка», «следующий кадр», «приблизь»;
-  “go to start”, “go to end”, “next edit”, “next frame”, “zoom in”.
-- «поставь вход», «поставь выход», «отметь клип», «поставь маркер», «следующий маркер»;
-  “mark in”, “mark out”, “mark clip”, “add marker”, “next marker”.
-- «добавь переход», «сгруппируй», «настрой скорость», «громче», «выбери лезвие»;
-  “add video transition”, “group”, “speed duration”, “louder”, “razor tool”.
-- «сохрани проект», «импорт медиа», «экспорт видео», «экспорт кадра»;
-  “save project”, “import media”, “export video”, “export frame”.
-- «играй», «пауза», «выключись»; “play”, “pause”, “stop listening”.
+Stop listening before entering keys in **Settings → Jarvis**. Choose Automatic or
+ElevenLabs to see the ElevenLabs field. The OpenAI field appears for OpenAI
+recognition or optional interpretation and shares the key with Vertical Videos.
+**OK** saves a replacement and **Cancel** discards the draft. On macOS, Keychain stores
+the keys under `Smotri.Jarvis.ElevenLabs` and `Smotri.VerticalVideos.OpenAI`, account
+`api-key`. ElevenLabs also checks the previous FilmCraft entry. Other desktop platforms
+keep entered keys for the session. The app also accepts `ELEVENLABS_API_KEY` and
+`OPENAI_API_KEY`. Projects, preferences and UI inspection exclude the key fields.
 
-Parameterized commands (integer values, no inferred units):
+Microphone commands are processed in memory. The latest phrase may appear in status,
+review and control-channel feedback. Avoid dictating secrets. Stopping clears pending
+questions and suggestions and drops queued results. An upload already sent to a service
+cannot be recalled.
 
+## Finding and speaking commands
+
+Start the phrase with the wake name. Saying it alone arms the next final segment for
+four seconds. The default name accepts common variants such as «джервис» and «жарвис».
+Only final transcripts can execute. Ordinary transcripts over 512 characters or delayed
+more than three seconds in the editor queue are ignored.
+
+Say «Джарвис, команды» or “Jarvis, voice commands” to open the searchable reference.
+Search by phrase or command ID and expand a result to see its alternatives. The counts
+show distinct actions and unambiguous exact phrases in this build. Word order variants,
+parameter combinations and chains can add more ways to say an action.
+
+The registry uses available labels from all 12 interface catalogs independently of
+the current interface language. These include English, Russian, Ukrainian, Spanish,
+Brazilian Portuguese, French, German, Italian, Indonesian, Japanese, Korean and
+Simplified Chinese. Coverage varies by translation. The conversational grammar and
+multi-step examples focus on Russian and English.
+
+- Use the exact button label or full menu path, for example “command Sequence Add Edit”,
+  «нажми кнопку развернуть все дорожки», “press increase video tracks height” or
+  “натисни копіювати”. An explicit button request is a single literal command.
+  If a name is ambiguous, include its menu or panel.
+- “Open project” opens a file picker. “Open the project panel” shows the panel.
+  Try «открой панель история», “undock the effects panel” or “close the history panel”.
+- Examples in other languages include “guarda el proyecto”, “ajoute un marqueur”,
+  “nächstes Bild”, “クリップを分割” and “실행 취소”.
+
+Only registered actions and supported parameters are available. File pickers, arbitrary
+text entry and export settings still need manual input. Disabled actions report editor
+errors. Save unsaved work before creating a new project or opening the demo. Most editor
+edits are blocked while a dialog is open. “Close dialog” / «закрой диалог» discards
+Preferences or a clip settings dialog. Use the other dialogs’ own Cancel buttons.
+
+## Common commands
+
+Prefix each example with the current wake name. “Cut” moves the selection to the
+clipboard. “Split” cuts at the playhead.
+
+| Task | Russian | English |
+| --- | --- | --- |
+| Select | выдели клип под курсором, следующий клип, выдели все, сними выделение | select clip at playhead, select next clip, select all, deselect all |
+| Edit | разрежь, разрежь все дорожки, скопируй, вырежи, вставь со сдвигом, удали со сдвигом, отмени | split, split all tracks, copy, cut, paste insert, ripple delete, undo |
+| Navigate | в начало, в конец, следующая склейка, следующий кадр, приблизь | go to start, go to end, next edit, next frame, zoom in |
+| Mark | поставь вход, поставь выход, отметь клип, поставь маркер, следующий маркер | mark in, mark out, mark clip, add marker, next marker |
+| Adjust | добавь переход, сгруппируй, настрой скорость, громче, выбери лезвие | add video transition, group, speed duration, louder, razor tool |
+| Files | сохрани проект, импорт медиа, экспорт видео, экспорт кадра | save project, import media, export video, export frame |
+| Playback and listening | играй, пауза, выключись | play, pause, stop listening |
+
+### Numbers, time and tracks
+
+Use explicit integer values and units for the following commands.
+
+- «перейди на второй кадр» / “go to frame 2” means the second frame of the sequence.
+  Spoken frames start at 1 (up to 100,000,000). The internal frame index starts at 0.
 - «вперед на 10 кадров» / “forward 10 frames”, «назад пять кадров» / “back five frames”
   (1–10,000 frames).
 - «перейди на 12 секунду» / “go to 12 seconds” (absolute position, 0–86,400 seconds).
-- «скорость 50 процентов» / “speed 50 percent” (1–1,000%; Scribe's `50%` spelling also works).
+- «скорость 50 процентов» / “speed 50 percent” (1–1,000%, including the spelling `50%`).
 - «громче на 3 дб» / “louder 3 db”, «тише на три децибела» / “quieter three db” (1–24 dB).
 - «заблокируй дорожку видео 1» / “lock track video one”; «разблокируй дорожку видео 1» /
   “unlock track video one”; «заглуши дорожку аудио 1» / “mute track audio one”;
   «включи дорожку аудио 1» / “unmute track audio one”. Tracks must already exist (1–99).
 
-Both digits and spoken zero–ten, twenty, fifty, hundred are supported. Other spelled-out numbers,
-decimals and dictated timecodes are not yet supported. Parameter commands never use fuzzy matching.
+Use digits for long numbers. Many commands also accept number words and ordinals,
+including “twenty five”, «двадцать пятый клип», “the 42nd clip” and «клип номер 10000».
+The supported wording depends on the parameter. Use whole numbers for frames and clip
+positions. Dictated timecodes and fractional clip numbers are unsupported.
 
-The catalog also exposes 444 registered menu/shortcut actions by their existing English and Russian
-labels (Russian falls back to English where the editor lacks a translation), independent of the
-chosen interface language. Use “command” / «команда» followed by the full menu path when names collide,
-e.g. “Jarvis, command Sequence Add Edit”. Exact matches precede typo matching; ambiguous registry
-names are rejected. Internal APIs requiring object ids are not exposed this way.
+## Command chains and review
 
-**Scope:** this provides voice command dispatch, not arbitrary field dictation or mouse replacement.
-Commands which normally open a dialog still open it: file selection, arbitrary text entry and
-export settings require manual input. Supported effect parameters are described below. Voice edits are blocked while the covered editor dialogs are
-open. A disabled command reports the normal editor error; recognition is not reported as successful
-execution. Coverage of a registry name does not prove the underlying alpha editor feature works in
-every project. Real microphone accuracy still depends on the speaker, noise and network.
+Say the entire chain in one turn, with short pauses. Use “then”, “after that”,
+«потом», «затем» or «после чего» to separate actions. Clear action boundaries
+can also work without a connector. Try these in the phrase preview first.
 
-Edits dispatch through the editor's normal command path and preserve existing selection,
-track targeting, command enablement and undo/redo behavior. This is a bounded command grammar, not a general natural-language
-assistant. Background speech containing the wake word can still activate it; use headphones
-when editing recordings containing these phrases.
+- «Сдвинься на второй кадр, выдели второй клип, удали его, подвинь на его место третий».
+- “Go to the second frame, select the second clip, delete it and move the third one in its place.”
+- “Delete clip 2 V1 then move clip 3 in its place.”
+- «Выдели второй клип, потом уменьши его масштаб на 20 процентов, после чего разрежь его пополам».
+- “Select second clip then reduce scale by twenty five percent then split it in half.”
 
-Automation: `jarvis.toggle` / `app.settings.jarvis` take `{}` (`jarvis.settings` is an alias). `ui.inspect.jarvis` reports
-`active`, `ready`, `feedback` (never the API key). Widget ids: `header.jarvis`,
-`settings.category.jarvis`, `jarvis.apiKey`, `settings.ok`, `settings.cancel`.
+**Clip numbers refer to the original timeline.** In the first example, the original
+third clip moves to the start of the deleted second clip. The replacement must be on
+the same track and fit without overwriting another clip. Linked partners move with it.
+A plain deletion leaves a vacancy. Ripple Delete closes the gap, so it cannot be followed
+by “in its place”. Select or identify a new target after deletion. “Delete it, split it”
+is rejected. Use a single request when addressing a clip by name.
 
-Implementation: `crates/ui-egui/src/jarvis.rs` owns recognition grammar and UI; the native
-adapter `apps/filmcraft/src/jarvis.rs` owns TLS, Keychain and microphone capture.
-Audio and event queues, transcript lengths and WebSocket frames are bounded. Native
-worker/capture panics become errors; credentials and raw service responses are not logged.
+Chains support navigation, selection, markers, deletion, reordering, duration, midpoint
+splits, effects, numeric parameters, adjustment layers and explicit shake presets.
+A target named in an effect step becomes the selection for subsequent pronouns.
+A midpoint split keeps the first half selected and puts any extra frame in the second
+half. Use separate requests for dialogs, asynchronous jobs, copy/paste, Undo, export
+and choices that need clarification.
 
-## Local verification (2026-10-24)
+The local parser checks the entire request before execution. A chain can contain up to
+16 engine steps, including implicit selections. A failed step rolls back the project and
+editor selection. Successful project edits in the chain share one Undo. Ask for explicit
+amounts, such as “decrease brightness by 20 percent”. A phrase like “a little darker”
+has no defined amount.
 
-- `cargo check -p filmcraft`, scoped Clippy with `-D warnings`, formatting and diff checks passed.
-- The original Jarvis tests covered bilingual aliases, negation/ambiguity,
-  expired wake windows, disabled/stale events, malformed UTF-8-safe text slices, and real
-  selected-clip deletion followed by Undo restoring the complete project.
-- Live Scribe session transcribed synthetic RU and EN audio as “Jarvis, удали со сдвигом.”
-  and “Jarvis, copy.” after the user's network connection was changed. The initial network
-  received ElevenLabs' regional restriction redirect.
-- Installed macOS app: control-channel verification observed off → connecting → ready → off,
-  with native microphone capture running, plus a rendered settings screenshot. RU and EN
-  settings were inspected in the native UI. No live spoken destructive edit was performed.
-- Full workspace CI was not run; no commit or push was made.
+### Confirmation and optional GPT interpretation
 
-## Expanded command verification (2026-10-24)
+- **Confirm command chains** is off by default. Enable it to review locally understood
+  chains before editing. A recognized single command can still run immediately.
+- **Use OpenAI for unrecognized requests** is a separate opt-in, off by default.
+  When the grammar cannot resolve an addressed request, the app may send its text
+  to OpenAI for a proposed plan, even with local microphone recognition. The request
+  includes the utterance and fixed action templates, without attaching recordings,
+  project files or timeline state. Spoken names and other details in the utterance
+  are part of the text. An OpenAI key is required.
+- The model can suggest up to eight supported actions using numbered or selected clips
+  and bounded integer values. The editor checks the result against its templates,
+  local grammar and allowed timeline commands. **Every GPT suggestion requires approval**,
+  including a single action. Check the displayed targets, order and values carefully.
+- In **Review voice actions**, click **Confirm** / **Cancel** or say “confirm” /
+  “cancel” or «подтверждаю» / «отмена» within 30 seconds. A change to the project,
+  sequence, selection or playhead invalidates the proposal. Repeat the request in
+  the new context. Turning listening off also clears the proposal.
 
-The expanded tests enumerate every curated alias and every unique registry phrase in RU/EN,
-compare 38 voice-dispatched workflows with the normal menu command (project, selection/playhead and
-UI state), check parameter edits plus complete Undo restoration, reject invalid numbers/units,
-and verify that modal dialogs and disabled commands cannot edit the timeline.
-The optional `FILMCRAFT_JARVIS_SPEECH_FIXTURES` test consumes local JSON rows of
-`{spoken, transcript, expected}` captured from Scribe; it never stores credentials.
-The local live run used 25 synthetic speech samples, including negative commands in both languages.
-This is a repeatable transport/grammar check, not a claim that every command was spoken by the user
-through the physical microphone. Generated speech and service transcripts stay under ignored `target/`.
+## Ripple delete with overlapping synced layers
 
-Expanded verification outcome: all 15 focused tests passed, including 1,474 registry phrases,
-38 workflow comparisons, parameter edits/Undo and all 25 live Scribe transcripts (including both
-negative commands, which did not execute). All 19 localization tests and scoped Clippy passed; full workspace CI was not run.
+Jarvis uses the normal Ripple Delete first. If an unselected sync-locked layer
+blocks it, it closes only the selected clips' tracks (or the selected gap's track).
+Other tracks remain unchanged and their sync-lock settings are preserved. Linked
+clips included in the selection move together. This fallback deliberately changes
+timing relative to untouched layers; Undo restores the whole operation in one step.
+It does not bypass locked target tracks. Other editor ripple operations retain their
+existing sync-conflict checks.
 
 ## Contextual editing and batch transcription
 
-The slot grammar also supports these RU / EN examples (each preceded by Jarvis):
+Use the current wake name before these Russian or English phrases.
 
 - «выдели клип» / “select clip”: clip at the playhead; selected track preferred, otherwise
   the highest video track with a clip there, or audio for audio-only sequences.
 - «выдели второй клип на видео 2» / “select second clip on video 2”. Clip order is chronological,
   numbers start at 1. Use “audio” / «аудио» for audio tracks. Names: «выдели клип по имени Sunset».
-  Ambiguous names fail; specifying a track avoids guessing.
+  Ambiguous names fail. For numbered clips, specify the track or use the selected track
+  of the requested kind, falling back to the first track. Clip ordinals range from 1 to 10,000.
 - «перейди к следующему клипу» / “go to next clip”; previous / «предыдущему».
 - «сдвинь таймлайн влево на 10 кадров» / “move playhead left by 10 frames”. This moves the playhead.
 - «добавь черно белый эффект» / “add black and white”. Effect registry names and available Russian
@@ -147,10 +213,13 @@ The slot grammar also supports these RU / EN examples (each preceded by Jarvis):
   Numeric, angle, choice and boolean parameters are supported. Use “minus” / «минус» for signs,
   “point” / «точка» for spoken decimals. Points, colours, curves, paths and arbitrary text still use UI.
 
+### Batch transcription and pause removal
+
 «расшифруй клип» / “transcribe clip” renders the selected clip's linked audio; «расшифруй таймлайн» /
 “transcribe timeline” renders the sequence audio mix, including effects and routing, to mono 16 kHz.
-A separate background request uses ElevenLabs **scribe_v2**, word timestamps and automatic language
-recognition. It does not record the microphone. The configured key is read from Keychain on macOS.
+These commands and the voice pause-removal workflow send rendered project audio to ElevenLabs **scribe_v2** for word timestamps
+and automatic language detection, even when microphone recognition runs locally. They require
+an ElevenLabs key. The batch job reads project audio independently of microphone capture.
 Two hours is the maximum per analysis; cancellation is checked while rendering and after the HTTP
 request (a pending upload may take up to its ten-minute timeout to finish).
 
@@ -175,169 +244,6 @@ project and refuses to apply if it changed during analysis; the dated archive re
 This is conservative energy-based editing, not source separation or a guarantee that every quiet
 syllable was recognized. Listen to the result and use «отменить» / “undo” as needed.
 
-
-## Spoken clarifications
-
-«Джарвис, добавь шейк» / “Jarvis, add shake” (also «добавь здесь тряску») asks which preset:
-1. Hit shake / ударный.
-2. EDIT with flash / EDIT со вспышкой.
-3. Handheld / живая камера с рук.
-
-The question appears in the status line and is synthesized with the same ElevenLabs key using
-`eleven_flash_v2_5` and the default George voice. Only the short question is spoken; numbered
-choices remain text. The microphone stays connected during synthesis and playback. Reply immediately
-using a number or preset name,
-with or without the wake word. The question stays open until answered, cancelled or replaced;
-there is no 30-second choice timeout. Replies such as «давай второй», «E1», «со вспышкой»,
-«с рук» and “choose option two” are accepted. «Повтори вопрос» / “repeat question” speaks it again. «отмена» / “cancel” abandons the choice. An explicitly
-named preset still applies immediately. A new addressed command replaces the pending question.
-
-Questions bind to the project, sequence, selection and playhead at the time they were asked.
-Changing any of those requires a new request; an answer never silently targets a different clip.
-Turning Jarvis off cancels the pending question and playback. TTS failures leave the textual question
-available and keep listening; HTTP failures expose only an error code, never the key.
-UI/control commands: `jarvis.askShake {target?}`, `jarvis.choose {choice:0|1|2}` (control indices are
-zero-based; spoken numbers start at one). Inspection exposes `speaking` and `awaitingChoice`.
-
-
-### Contextual and dialogue verification (2026-10-24)
-
-18 Jarvis tests and five engine voice-edit/transcription tests passed, including 36
-real Scribe transcripts of synthetic RU/EN speech. Release build, scoped Clippy
-with warnings denied, formatting and diff checks passed. Full workspace CI was not run.
-The installed macOS build was exercised on an isolated demo project: spoken clarification,
-listener restart, EDIT choice and Undo, effect/blend/scale edits and Undo. A real batch
-Scribe request archived/imported a transcript and removed a synthetic silent gap
-(131 frames became 88), with boundary gain fades. The question and Settings UI were
-visually inspected. Spoken answers are parser-tested; the user's own microphone
-pronunciation and subjective audio quality have not been evaluated.
-
-
-### Ripple delete with overlapping synced layers
-
-Jarvis uses the normal Ripple Delete first. If an unselected sync-locked layer
-blocks it, it closes only the selected clips' tracks (or the selected gap's track).
-Other tracks remain unchanged and their sync-lock settings are preserved. Linked
-clips included in the selection move together. This fallback deliberately changes
-timing relative to untouched layers; Undo restores the whole operation in one step.
-It does not bypass locked target tracks. Other editor ripple operations retain their
-existing sync-conflict checks.
-
-Regression checks: three voice-edit engine tests and all 19 Jarvis UI/grammar tests
-passed, including a selected linked clip and a selected gap blocked by V2/A2,
-preserved sync-lock flags and full-project Undo. The existing strict editor
-ripple-delete regression also passes. Scoped release Clippy, formatting and diff
-checks passed.
-
-
-## Rhythmic auto edit
-
-Select timeline video clips and music/audio clips, then say “Jarvis, edit”,
-“Jarvis, make an edit”, «Джарвис, сделай эдит» or «Джарвис, сделай монтаж под музыку».
-`voice.autoEdit {}` performs local background audio analysis; it does not send music
-to ElevenLabs. Realtime Scribe still recognises the spoken command.
-
-The selected audible audio is rendered to a stereo 48 kHz WAV in `Jarvis Edits`
-beside the saved project (or the application data folder). Spectral-flux attacks
-use a local threshold; the existing tempo/beat tracker provides a rhythm grid,
-with strong off-beat fills allowed. Weak/absent rhythmic content produces an error.
-The resulting dated `Jarvis Edit` sequence opens automatically. Its continuous
-music covers the selected audio range, and video alternates between source items.
-Short source clips are reused from varying offsets within their selected trims.
-When only one source item is available, repeated shots of that item are unavoidable.
-
-Beat accents add separate Transform zoom, decaying camera shake, occasional
-brightness flashes and glow. Existing source framing/effects are copied; the
-original sequence stays intact. One Undo removes the generated project additions.
-The rendered WAV remains on disk. Cancellation is available through Jobs; changing
-the project, active sequence or selection during analysis prevents application.
-
-Initial limits: 2–180 seconds of selected audio, at most 100 video and 100 audio
-clips, forward clips without frame holds or animated time remapping, maximum 1200
-output shots. Gaps in the selected audio range are preserved. Selection is literal:
-linked source audio included in the selection participates in the mix, so deselect
-it if only the music should be heard. Cut timing follows attacks/tempo, not semantic
-understanding of the footage or lyrics. Complex effect dialogs remain editable by hand.
-
-
-Auto-edit verification: two new engine tests passed (quiet/loud drum attacks,
-silence/invalid samples, source bounds, alternation, visible rendered output,
-original sequence preservation, stale selection, missing input and single Undo),
-as did all 19 Jarvis tests and scoped Clippy. The installed macOS app assembled
-32 shots from three selected sources and a 16-second generated drum track, then
-passed Undo/Redo and H.264 export with stereo 48 kHz AAC audio. Its timeline and
-program monitor were visually inspected. Tests use synthetic material; arbitrary
-real-world music and aesthetic quality still require editorial judgement.
-
-## Conversational variants and atomic chains (2026-10-24)
-
-ElevenLabs remains the sole speech provider; no language-model account or API key is needed.
-A conservative rewriting layer accepts polite introductions, infinitives, some reordered clip
-references, selection pronouns, spelled-out integer percentages (including “twenty five” /
-«двадцать пять»), and a unique one-letter typo in supported long verbs. Numeric values and clip
-numbers are never fuzzy guessed.
-
-Examples:
-- «Хочу на втором клипе сделать яркость поменьше на 20 процентов».
-- «Выдели второй клип, потом уменьши его масштаб на 20 процентов, после чего разрежь его пополам».
-- “Select second clip then reduce scale by twenty five percent then split it in half”.
-
-Explicit connectors `потом / затем / после чего / после этого / then / after that` form a
-bounded sequence (at most 16 engine steps). All clauses must parse before any action starts.
-Supported chain actions are clip/effect selection, effects, numeric parameters, explicit shake
-presets, midpoint split, clear/ripple delete, playhead frame steps, next/previous clip.
-A target named by an effect step becomes the selection for subsequent pronouns. The midpoint split
-cuts one clip on a frame boundary and leaves its first half selected. For an odd frame count the
-second half has the extra frame. `voice.plan` groups edits into one Undo; a failed step rolls back
-project and editor selection. Commands with external side effects, asynchronous analysis, Undo,
-modal dialogs, and unresolved shake choices cannot be mixed into these atomic chains.
-
-This is still a deterministic grammar, not unrestricted semantic reasoning. “A little darker”
-without a number and “align it to the third beat” are not interpreted by this layer. Unknown clauses,
-negations, incomplete chains and ambiguous targets do not execute a recognized prefix. Use a
-complete final utterance; partial streaming transcripts never trigger edits.
-
-Validation: all 21 Jarvis UI/grammar tests and four engine voice-edit tests passed. Scoped release
-Clippy, formatting and diff checks passed. The native release app was driven against a separate demo:
-select second clip → reduce scale → split halfway, one Undo, and a failing final step that restored
-all original timeline tracks. Settings examples were visually checked. The release was installed in
-`~/Applications/FilmCraft.app`; microphone speech was not re-recorded for this parser-only update.
-
-### Dialogue timeout fix (2026-10-24)
-
-Removed the 30-second choice timer and repeated posting of unchanged feedback. A queued choice
-reply may survive an editor stall; application still validates the captured project, selection,
-sequence and playhead. Ordinary stale commands retain their three-second expiry. Added the
-«выбери шейк» entry phrase and conversational/E1/E2/E3 replies. Regression tests cover simulated
-TTS completion, microphone readiness, delayed unaddressed answers, one application, Undo and
-changed-context rejection. All 22 Jarvis tests plus the engine chain test, scoped release Clippy,
-formatting and diff checks passed. Real ElevenLabs testing reached microphone-ready with the
-question pending; the extended live test was interrupted by a new spoken command, correctly
-replacing the question. No claim of a clean end-to-end live delayed-answer test is made.
-
-### Hide or enable Jarvis
-
-Settings → Jarvis → Enable Jarvis controls `jarvis.enabled` (on by default for
-existing and new preferences). Apply with OK; Cancel discards the change. Disabling
-stops microphone/reply activity and pending clarification, hides the header button,
-and blocks `jarvis.toggle`. Enabling restores the button without starting listening.
-The credential stays in Keychain.
-
-### Adjustment layers and short shake accents
-
-“Создай/создать/добавь корректирующий слой” and “create/add adjustment layer”
-create and place a real adjustment source at the playhead. It ends at the selected
-video clip's end (or the clip under the playhead), with a five-second fallback.
-Placement reuses an unlocked, enabled empty span above all overlapping video clips
-or creates a new upper video track. Existing clips and audio are not overwritten.
-
-Hit/EDIT presets now default to a short adjustment overlay (about 280 ms, snapped to
-sequence frames and bounded by the target clip). Their envelope settles in 260 ms.
-“На сам клип” / “directly on clip” applies the accent to the clip instead. Handheld
-remains a full-clip effect; “корректирующим слоем” / “as adjustment layer” instead
-creates an overlay covering the selected video span. These are effects, never
-transitions; creation, placement and effects are one Undo operation.
-
 ### Numeric edits, duration and order
 
 Spoken scale increases/decreases use percentage points: 120% minus 20 becomes
@@ -360,15 +266,76 @@ rolled back. “Добавь маркер под названием удар” 
 add named or timed timeline markers; next/previous/delete marker commands remain
 available. Each edit can be undone in one step.
 
-### Short clarification replies and barge-in
+## Spoken clarifications
 
-Shake choices remain visible as numbered text. ElevenLabs speaks only “Какую тряску добавить?” /
-“Which shake would you like?”. Microphone capture, Scribe transport and event polling continue
-during synthesis and playback. A recognized choice cancels playback without reconnecting Scribe.
-Exact normalized question echoes are removed, including a question followed by a choice in one
-transcript; the question contains no wake word or valid choice. This is transcript-level echo
-filtering, not acoustic echo cancellation: loud speakers can still mask simultaneous user speech.
-Physical speaker/microphone overlap needs confirmation on the user's audio setup.
+«Джарвис, добавь шейк» / “Jarvis, add shake” (also «добавь здесь тряску») offers three presets.
+
+1. Hit shake / ударный.
+2. EDIT with flash / EDIT со вспышкой.
+3. Handheld / живая камера с рук.
+
+The numbered choices appear in the status line in every mode. In ElevenLabs mode,
+the app also speaks the short question using the configured ElevenLabs key. Reply with
+a number or preset name, with or without the wake name. Try «давай второй», «E1»,
+«со вспышкой», «с рук» or “choose option two”. «Повтори вопрос» / “repeat question”
+repeats the prompt. «Отмена» / “cancel” abandons it. Naming the preset in the initial
+request skips the question.
+
+Shake choices have no 30-second approval timer. The question stays open until answered,
+cancelled or replaced by another addressed command. Changing the project, sequence,
+selection or playhead invalidates the choice. Stopping Jarvis clears it. If speech
+synthesis fails, the text remains available.
+
+In ElevenLabs mode, microphone capture continues while the question is spoken. An answer
+interrupts playback. The app filters exact echoes of the question from transcripts.
+Speaker output can still mask the reply.
+
+Automation uses `jarvis.askShake {target?}` and `jarvis.choose {choice:0|1|2}`.
+Control indices start at zero and spoken numbers start at one.
+
+### Adjustment layers and short shake accents
+
+“Создай/создать/добавь корректирующий слой” and “create/add adjustment layer”
+create and place a real adjustment source at the playhead. It ends at the selected
+video clip's end (or the clip under the playhead), with a five-second fallback.
+Placement reuses an unlocked, enabled empty span above all overlapping video clips
+or creates a new upper video track. Existing clips and audio are not overwritten.
+
+Hit/EDIT presets now default to a short adjustment overlay (about 280 ms, snapped to
+sequence frames and bounded by the target clip). Their envelope settles in 260 ms.
+“На сам клип” / “directly on clip” applies the accent to the clip instead. Handheld
+remains a full-clip effect; “корректирующим слоем” / “as adjustment layer” instead
+creates an overlay covering the selected video span. These are effects, never
+transitions; creation, placement and effects are one Undo operation.
+
+## Rhythmic auto edit
+
+Select timeline video clips and music/audio clips, then say “Jarvis, edit”,
+“Jarvis, make an edit”, «Джарвис, сделай эдит» or «Джарвис, сделай монтаж под музыку».
+`voice.autoEdit {}` analyzes the selected music locally. The configured microphone
+recognizer handles the spoken request.
+
+The selected audible audio is rendered to a stereo 48 kHz WAV in `Jarvis Edits`
+beside the saved project (or the application data folder). Spectral-flux attacks
+use a local threshold; the existing tempo/beat tracker provides a rhythm grid,
+with strong off-beat fills allowed. Weak/absent rhythmic content produces an error.
+The resulting dated `Jarvis Edit` sequence opens automatically. Its continuous
+music covers the selected audio range, and video alternates between source items.
+Short source clips are reused from varying offsets within their selected trims.
+When only one source item is available, repeated shots of that item are unavoidable.
+
+Beat accents add separate Transform zoom, decaying camera shake, occasional
+brightness flashes and glow. Existing source framing/effects are copied; the
+original sequence stays intact. One Undo removes the generated project additions.
+The rendered WAV remains on disk. Cancellation is available through Jobs; changing
+the project, active sequence or selection during analysis prevents application.
+
+Initial limits: 2–180 seconds of selected audio, at most 100 video and 100 audio
+clips, forward clips without frame holds or animated time remapping, maximum 1200
+output shots. Gaps in the selected audio range are preserved. Selection is literal:
+linked source audio included in the selection participates in the mix, so deselect
+it if only the music should be heard. Cut timing follows attacks/tempo, not semantic
+understanding of the footage or lyrics. Complex effect dialogs remain editable by hand.
 
 ## Manual cleanup of selected clips
 
@@ -417,8 +384,15 @@ Undo and invalid inputs. Live API and UI validation is recorded separately in lo
 
 ## SoundPad and docked workflow commands
 
-See [SoundPad](soundpad.md) for the new Russian/English search, numbered preview/import and workflow phrases. Voice previews never import automatically. Stop is accepted during SoundPad playback; other voice editing is held until playback and its echo tail end. Vertical-video analysis, selection, creation and batch export use the same commands and current panel options as manual controls. Duplicate take choices specify both take and group numbers. Search, preview and file-picker steps are separate commands; asynchronous workflows are not combined into an editing command chain.
+See [SoundPad](soundpad.md) for Russian and English search, preview and import phrases.
+Try «найди звук удар», “preview sound two” or “import sound 2 into project”. Preview
+never imports automatically. During playback and for three seconds afterward, use an
+addressed stop command. Other voice edits are held during this interval.
 
+Vertical-video analysis, selection, creation and batch export use the same commands
+and current panel options as manual controls. Duplicate take choices specify both
+take and group numbers. Issue search, preview, file-picker and asynchronous workflow
+commands separately.
 
 ## Shaker and manual Beat Edit
 
@@ -447,3 +421,35 @@ Timeline clip right-click → **Эдит / Beat Edit**, below the silence and du
 commands, invokes the same `voice.autoEdit` command as Jarvis. Select video clips
 and music/audio first. It creates a separate beat-cut sequence, preserves originals,
 and can be undone in one step; missing selection inputs produce an actionable error.
+
+## Automation and testing
+
+- `jarvis.toggle {}` switches listening on or off. `app.settings.jarvis {}`
+  opens preferences. `jarvis.settings` is an alias.
+- `jarvis.install {}` starts the local model download or verification.
+- `jarvis.preview {"text":"delete clip 2 v1 then move clip 3 in its place"}`
+  takes a phrase **without** the wake name and returns the local command ID and
+  parameters. It does not execute the command, open a microphone or request GPT.
+- `prefs.set` accepts `jarvis.enabled`, `jarvis.provider`, `jarvis.wakeName`,
+  `jarvis.verifyChains` and `jarvis.interpret`. Use the provider IDs in the table above.
+- The `jarvis` object in `ui.inspect` includes `active`, `ready`, `feedback`,
+  `speaking` and `awaitingChoice`. The latter refers to the shake question.
+- Widget IDs include `header.jarvis`, `settings.category.jarvis`,
+  `settings.jarvis.wakeName`, `settings.jarvis.provider`, `jarvis.probe`,
+  `jarvis.commandSearch`, `jarvis.confirm`, `jarvis.reject`, `settings.ok` and
+  `settings.cancel`. Keep credentials out of automation transcripts.
+
+The UI and grammar live in `crates/ui-egui/src/jarvis.rs` and its modules.
+`apps/filmcraft/src/jarvis.rs` and its modules handle microphone input, recognition
+and optional interpretation. `crates/engine/src/voice_edit.rs` validates and runs chains.
+
+The optional `FILMCRAFT_JARVIS_SPEECH_FIXTURES` test reads a JSON array with at least
+25 rows containing `spoken`, `transcript` and `expected`. The ignored offline recognition
+test uses an installed Whisper base model and `FILMCRAFT_JARVIS_PCM` pointing to mono
+16 kHz signed 16-bit little-endian PCM. Use synthetic or authorized audio.
+
+Earlier checks on 2026-10-24 exercised the original Scribe path using synthetic Russian
+and English speech, a separate demo project, editing and Undo comparisons, shake choices,
+batch transcription and Beat Edit export. Those checks predate the new provider choices,
+custom wake name and GPT review. Test recognition with the intended input device,
+network and language before using it on a live project.

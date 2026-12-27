@@ -974,6 +974,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
             let reset = button(app, ui, "settings.reset", tl!("Reset…"), false);
             if reset && d.page == "jarvis" {
                 app.jarvis.clear_key_draft();
+                app.shorts.key.clear();
+                d.values["jarvis"] = filmcraft_engine::autosave::Preferences::default().to_value()["jarvis"].clone();
             } else if reset && d.page == "inserts" {
                 app.inserts.clear_key_draft();
                 app.soundpad.key.clear();
@@ -997,6 +999,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
         });
         ui.add_space(14.0);
     });
+    if apply && filmcraft_engine::settings::validate("jarvis.wakeName", &d.values["jarvis"]["wakeName"]).is_err() {
+        apply = false;
+        d.message = tl!("Use a name of up to four words and 32 characters").into();
+    }
     if apply && let Err(error) = app.jarvis.apply_key_draft() {
         d.message = error;
         apply = false;

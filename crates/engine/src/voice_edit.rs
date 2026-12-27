@@ -1,7 +1,7 @@
 //! Deterministic contextual editing for voice; shared by UI, CLI and control channel.
 use crate::commands::{CommandSpec, has_seq};
 use crate::{EngineError, Result, Session};
-use filmcraft_project::{ClipId, EffectKind, TrackKind, effect::find_effect};
+use filmcraft_project::{ClipId, EffectKind, Sequence, TrackId, TrackKind, effect::find_effect};
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
 use serde_json::{Value, json};
 
@@ -22,13 +22,17 @@ fn normalized(s: &str) -> String {
 /// Explicit targets never silently fall back to the selection. Ordinals are chronological,
 /// one-based within a track. With no track use the selected clip's track, else V1/A1.
 pub fn targets(s: &Session, p: &Value, video_only: bool) -> Result<Vec<ClipId>> {
+    let q = s.active_sequence().ok_or_else(|| err("no sequence is open"))?;
+    targets_in(s, q, p, video_only)
+}
+
+fn targets_in(s: &Session, q: &Sequence, p: &Value, video_only: bool) -> Result<Vec<ClipId>> {
     if !p.is_object() {
         return Err(err("parameters must be an object"));
     }
     if p.get("target").is_some_and(|t| !t.is_object()) {
         return Err(err("target must be an object"));
     }
-    let q = s.active_sequence().ok_or_else(|| err("no sequence is open"))?;
     let target = p.get("target").unwrap_or(&Value::Null);
     if let Some(t) = target.as_object() {
         if t.keys().any(|k| !matches!(k.as_str(), "kind" | "track" | "ordinal" | "name" | "atPlayhead")) {
@@ -37,6 +41,7 @@ pub fn targets(s: &Session, p: &Value, video_only: bool) -> Result<Vec<ClipId>> 
         if t.get("kind").is_some_and(|v| !matches!(v.as_str(), Some("video" | "audio")))
             || t.get("name").is_some_and(|v| !v.is_string())
             || (t.contains_key("name") && t.contains_key("ordinal"))
+            || t.get("atPlayhead").is_some_and(|v| v != true || t.contains_key("ordinal") || t.contains_key("name"))
         {
             return Err(err("invalid or conflicting clip target"));
         }
@@ -59,7 +64,11 @@ pub fn targets(s: &Session, p: &Value, video_only: bool) -> Result<Vec<ClipId>> 
     if audio && video_only {
         return Err(err("Select a video clip for this effect"));
     }
-    let tracks = if audio || (!video_only && q.video_tracks.iter().all(|t| t.items.is_empty())) { &q.audio_tracks } else { &q.video_tracks };
+    let tracks = if audio || (!video_only && target.get("kind").is_none() && q.video_tracks.iter().all(|t| t.items.is_empty())) {
+        &q.audio_tracks
+    } else {
+        &q.video_tracks
+    };
     let requested = target.get("track").and_then(Value::as_u64);
     if target.get("track").is_some() && requested.is_none() {
         return Err(err("invalid track number"));
@@ -374,11 +383,129 @@ fn ripple_delete(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(json!({"scope":"selectedTracks"}))
     })
 }
+/// The outer voice command is the only replay and persistence unit. Nested
+/// Session::execute calls would otherwise journal a deletion twice or publish an
+/// intermediate project to the autosave worker before the operation succeeds.
+fn voice_transaction(s: &mut Session, label: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    let clean = !s.is_dirty();
+    let before = s.project.clone();
+    let journal = std::mem::take(&mut s.journal);
+    let persistence = s.persistence.take();
+    // edit_group rolls back before resuming an unwind. Restore the worker and
+    // journal on that path as well, so future edits still reach recovery storage.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.edit_group(label, run)));
+    s.persistence = persistence;
+    s.journal = journal;
+    let result = result.unwrap_or_else(|_| Err(err("Internal voice editing error. Check the crash log.")));
+    if result.is_err() && clean && std::sync::Arc::ptr_eq(&before, &s.project) {
+        // edit_group bumps the revision to invalidate previews on rollback.
+        s.saved_revision = s.revision;
+    }
+    result
+}
+
+/// Explicit deletion is stricter than Clear. A pronoun requires one selected clip (or
+/// one linked A/V group) and must never fall back to the playhead, a gap or a caption.
+fn deletion_target(s: &Session, p: &Value) -> Result<ClipId> {
+    let o = p.as_object().ok_or_else(|| err("invalid clip deletion"))?;
+    if o.keys().any(|k| !matches!(k.as_str(), "target" | "selected" | "ripple")) || o.get("ripple").is_some_and(|v| !v.is_boolean()) {
+        return Err(err("invalid clip deletion parameters"));
+    }
+    if o.get("selected") == Some(&Value::Bool(true)) && !o.contains_key("target") {
+        let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+        let first = s.state.selection.first().ok_or_else(|| err("select a clip before deleting it"))?;
+        let (_, clip) = q.find_item(*first).ok_or_else(|| err("selected clip is missing"))?;
+        if s.state.selection.iter().skip(1).any(|id| clip.link.is_none() || q.find_item(*id).is_none_or(|(_, c)| c.link != clip.link)) {
+            return Err(err("select one clip before deleting it"));
+        }
+        return primary_target(s, p);
+    }
+    if o.contains_key("selected") || !o.get("target").is_some_and(|t| ["atPlayhead", "ordinal", "name"].iter().any(|key| t.get(*key).is_some())) {
+        return Err(err("identify a clip to delete"));
+    }
+    let ids = targets(s, p, false)?;
+    ids.first().copied().ok_or_else(|| err("clip missing"))
+}
+fn delete_clip(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = deletion_target(s, p)?;
+    let ids = linked_targets(s, &[id])?;
+    voice_transaction(s, "Voice: delete clip", |s| {
+        s.execute("timeline.select", json!({"clips":ids,"linked":false}))?;
+        let cmd = if p.get("ripple") == Some(&Value::Bool(true)) { "voice.rippleDelete" } else { "edit.clear" };
+        s.execute(cmd, json!({}))?;
+        if s.active_sequence().is_none_or(|q| ids.iter().any(|id| q.find_item(*id).is_some())) {
+            return Err(err("could not delete the whole linked clip"));
+        }
+        Ok(json!({"deleted":ids}))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    track: TrackId,
+    start: Tick,
+    position: usize,
+}
+
+fn slot(q: &Sequence, id: ClipId) -> Result<Slot> {
+    let (track, c) = q.find_item(id).ok_or_else(|| err("the referenced clip no longer exists"))?;
+    let tr = q.track(track).ok_or_else(|| err("missing track"))?;
+    let before = tr.items.iter().filter(|other| (other.start, other.id) < (c.start, c.id)).count();
+    Ok(Slot { track, start: c.start, position: before.saturating_add(1) })
+}
+
+/// Keep ordinals tied to the original clips, even after a cut, move or deletion.
+/// Translate the stable id back to an explicit current target for the regular command.
+fn bind_ordinal(s: &Session, original: &Sequence, p: &mut Value, previous: Option<TrackId>) -> Result<Option<TrackId>> {
+    if p.get("target").and_then(|t| t.get("ordinal")).is_none() {
+        return Ok(previous);
+    }
+    if let Some(tr) = previous.and_then(|id| original.track(id))
+        && p["target"].get("track").is_none()
+        && p["target"].get("kind").is_none()
+        && let Some(n) = original.tracks(tr.kind).iter().position(|t| t.id == tr.id)
+    {
+        p["target"]["track"] = json!(n.saturating_add(1));
+        p["target"]["kind"] = json!(if tr.kind == TrackKind::Video { "video" } else { "audio" });
+    }
+    let ids = targets_in(s, original, p, false)?;
+    let id = ids.first().copied().ok_or_else(|| err("clip missing"))?;
+    let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let current = slot(q, id)?;
+    let tr = q.track(current.track).ok_or_else(|| err("missing track"))?;
+    let index = q.tracks(tr.kind).iter().position(|t| t.id == tr.id).ok_or_else(|| err("missing track"))?;
+    let kind = if tr.kind == TrackKind::Video { "video" } else { "audio" };
+    p["target"] = json!({"ordinal":current.position,"track":index.saturating_add(1),"kind":kind});
+    Ok(Some(current.track))
+}
+
+fn fill_slot(s: &mut Session, p: &Value, vacancy: Slot) -> Result<Value> {
+    if s.state.selection.is_empty() && p.get("target").and_then(Value::as_object).is_none_or(|t| t.is_empty()) {
+        return Err(err("specify which clip should fill the vacated position"));
+    }
+    let id = primary_target(s, p)?;
+    linked_targets(s, &[id])?;
+    let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    if slot(q, id)?.track != vacancy.track {
+        return Err(err("the replacement clip must be on the same track"));
+    }
+    let moves = json!([{"clip":id,"track":vacancy.track,"time":vacancy.start.0}]);
+    let result = s.execute("timeline.move", json!({"moves":moves,"linked":true,"insert":false}))?;
+    if result.get("overwritten").and_then(Value::as_array).is_none_or(|v| !v.is_empty())
+        || s.active_sequence().and_then(|q| q.find_item(id)).is_none_or(|(_, c)| c.start != vacancy.start)
+    {
+        return Err(err("the replacement does not fit without overwriting another clip"));
+    }
+    Ok(result)
+}
+
 /// Only synchronous project/state operations may enter an atomic spoken chain.
 pub fn plan_command_allowed(id: &str) -> bool {
     matches!(
         id,
         "voice.selectClip"
+            | "voice.deleteClip"
+            | "voice.shakerHit"
             | "voice.selectEffect"
             | "voice.effect"
             | "voice.parameter"
@@ -393,7 +520,17 @@ pub fn plan_command_allowed(id: &str) -> bool {
             | "markers.clearCurrent"
             | "voice.rippleDelete"
             | "edit.clear"
+            | "playhead.set"
             | "playhead.step"
+            | "playhead.start"
+            | "playhead.end"
+            | "playhead.stepForward"
+            | "playhead.stepBack"
+            | "playhead.nextEdit"
+            | "playhead.prevEdit"
+            | "playhead.selectedClipStart"
+            | "playhead.selectedClipEnd"
+            | "timeline.selectClipAtPlayhead"
             | "timeline.selectNextClip"
             | "timeline.selectPrevClip"
     )
@@ -416,19 +553,66 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(err("unsupported command in voice chain"));
         }
     }
-    let journal = s.journal.clone();
-    let result = s.edit_group("Jarvis: command chain", |s| {
+    voice_transaction(s, "Jarvis: command chain", |s| {
+        let original = s.project.clone();
+        let original = s.state.active_sequence.and_then(|id| original.sequence(id)).ok_or(EngineError::NoSequence)?;
         let mut results = Vec::new();
+        let mut previous = None;
+        let mut vacancy: Option<Slot> = None;
+        let mut spoken_selection = false;
         for (i, step) in steps.iter().enumerate() {
             let id = step.get("id").and_then(Value::as_str).ok_or_else(|| err("missing command"))?;
-            let params = step.get("params").cloned().ok_or_else(|| err("missing parameters"))?;
-            results.push(s.execute(id, params).map_err(|e| err(format!("Step {}: {e}. Chain rolled back.", i + 1)))?);
+            let mut params = step.get("params").cloned().ok_or_else(|| err("missing parameters"))?;
+            let run = || -> Result<Value> {
+                previous = bind_ordinal(s, original, &mut params, previous)?;
+                if id == "voice.deleteClip" {
+                    let target = deletion_target(s, &params)?;
+                    let deleted = slot(s.active_sequence().ok_or(EngineError::NoSequence)?, target)?;
+                    previous = Some(deleted.track);
+                    vacancy = (params.get("ripple") != Some(&Value::Bool(true))).then_some(deleted);
+                } else if id == "voice.reorder" {
+                    if let Some(v) = vacancy.take()
+                        && (params.get("position").and_then(Value::as_str) == Some("deleted")
+                            || params.get("position").and_then(Value::as_u64) == u64::try_from(v.position).ok())
+                    {
+                        return fill_slot(s, &params, v);
+                    }
+                } else if matches!(id, "edit.clear" | "voice.rippleDelete") {
+                    if params.as_object().is_none_or(|o| !o.is_empty()) || s.state.selection.is_empty() {
+                        return Err(err("select clips before deleting them in a chain"));
+                    }
+                    editable(s, &s.state.selection)?;
+                    vacancy = None;
+                } else if id == "playhead.set" {
+                    let valid = params.as_object().is_some_and(|o| o.len() == 1)
+                        && (params.get("frame").and_then(Value::as_u64).is_some_and(|f| f <= 100_000_000)
+                            || params.get("seconds").and_then(Value::as_u64).is_some_and(|t| t <= 86_400));
+                    if !valid {
+                        return Err(err("specify one valid frame or second"));
+                    }
+                }
+                // Navigation between "select the second clip" and "delete it"
+                // must not let Selection Follows Playhead silently change "it".
+                // Explicit subsequent selection commands still choose a new clip.
+                if spoken_selection && s.state.selection_follows_playhead && (id.starts_with("playhead.") || matches!(id, "markers.goNext" | "markers.goPrev"))
+                {
+                    s.state.selection_follows_playhead = false;
+                    let result = s.execute(id, params);
+                    s.state.selection_follows_playhead = true;
+                    return result;
+                }
+                let result = s.execute(id, params)?;
+                match id {
+                    "voice.selectClip" | "timeline.selectClipAtPlayhead" | "timeline.selectNextClip" | "timeline.selectPrevClip" => spoken_selection = true,
+                    "voice.deleteClip" | "edit.clear" | "voice.rippleDelete" => spoken_selection = false,
+                    _ => {}
+                }
+                Ok(result)
+            };
+            results.push(run().map_err(|e| err(format!("Step {}: {e}. Chain rolled back.", i + 1)))?);
         }
         Ok(json!({"results":results}))
-    });
-    // The outer command is the replay unit; never retain nested partial commands.
-    s.journal = journal;
-    result
+    })
 }
 fn primary_target(s: &Session, p: &Value) -> Result<ClipId> {
     let audio = p.get("target").and_then(|t| t.get("kind")).and_then(Value::as_str) == Some("audio");
@@ -475,6 +659,13 @@ fn duration(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("selected").is_some()
+        && (p.get("selected") != Some(&Value::Bool(true))
+            || s.state.selection.is_empty()
+            || p.get("target").and_then(Value::as_object).is_some_and(|t| !t.is_empty()))
+    {
+        return Err(err("select one clip before moving it"));
+    }
     let id = primary_target(s, p)?;
     let position = p
         .get("position")
@@ -515,7 +706,7 @@ fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
         }
         at = Tick(at.0.checked_add(c.duration.0).and_then(|v| v.checked_add(gap.0)).ok_or_else(|| err("reorder time overflow"))?);
     }
-    s.edit_group("Voice: reorder clips", |s| {
+    voice_transaction(s, "Voice: reorder clips", |s| {
         let result = s.execute("timeline.move", json!({"moves":moves,"linked":true,"insert":false}))?;
         if result.get("overwritten").and_then(Value::as_array).is_some_and(|v| !v.is_empty()) {
             return Err(err("Cannot reorder: linked audio would overwrite another clip"));
@@ -548,7 +739,7 @@ fn split_half(s: &mut Session, p: &Value) -> Result<Value> {
 }
 pub fn commands() -> Vec<CommandSpec> {
     type Run = fn(&mut Session, &Value) -> Result<Value>;
-    [("voice.shakerHit","Shaker Hit",shaker_hit as Run),("voice.duration","Voice Clip Duration",duration as Run),("voice.reorder","Voice Reorder Clips",reorder as Run),("voice.adjustmentLayer","Voice Adjustment Layer",adjustment as Run),("voice.plan","Voice Command Chain",plan as Run),("voice.splitHalf","Voice Split Clip in Half",split_half as Run),("voice.rippleDelete","Voice Ripple Delete",ripple_delete as Run),("voice.selectClip","Voice Select Clip",select as Run),("voice.selectEffect","Voice Select Effect",select_effect as Run),("voice.effect","Voice Apply Effect",effect as Run),("voice.parameter","Voice Effect Parameter",parameter as Run),("voice.shake","Voice Shake Preset",shake as Run)].into_iter().map(|(id,label,run)|CommandSpec{id,label,menu:&[],shortcut:None,params:if id == "voice.plan" {r#"{"steps":[{"id":str,"params":object}]}"#} else {r#"{"target":{"kind":"video|audio","track":1,"ordinal":1,"name":str}?,"effect":str?,"param":str?,"value":any?,"op":"set|add|percent"?,"preset":"hit|edit|handheld"?,"placement":"clip|layer"?,"seconds":number?,"position":integer?}"#},enabled:has_seq,run,journal:true}).collect()
+    [("voice.deleteClip","Voice Delete Clip",delete_clip as Run),("voice.shakerHit","Shaker Hit",shaker_hit as Run),("voice.duration","Voice Clip Duration",duration as Run),("voice.reorder","Voice Reorder Clips",reorder as Run),("voice.adjustmentLayer","Voice Adjustment Layer",adjustment as Run),("voice.plan","Voice Command Chain",plan as Run),("voice.splitHalf","Voice Split Clip in Half",split_half as Run),("voice.rippleDelete","Voice Ripple Delete",ripple_delete as Run),("voice.selectClip","Voice Select Clip",select as Run),("voice.selectEffect","Voice Select Effect",select_effect as Run),("voice.effect","Voice Apply Effect",effect as Run),("voice.parameter","Voice Effect Parameter",parameter as Run),("voice.shake","Voice Shake Preset",shake as Run)].into_iter().map(|(id,label,run)|CommandSpec{id,label,menu:&[],shortcut:None,params:if id == "voice.plan" {r#"{"steps":[{"id":str,"params":object}]} (ordinals refer to original clips; reorder position "deleted" fills the last vacated slot)"#} else if id == "voice.deleteClip" {r#"{"target":object|"selected":true,"ripple":bool?}"#} else {r#"{"target":{"kind":"video|audio","track":1,"ordinal":1,"name":str}?,"effect":str?,"param":str?,"value":any?,"op":"set|add|percent"?,"preset":"hit|edit|handheld"?,"placement":"clip|layer"?,"seconds":number?,"position":integer?}"#},enabled:has_seq,run,journal:true}).collect()
 }
 
 #[cfg(test)]
@@ -558,6 +749,167 @@ mod tests {
         let mut s = Session::default();
         s.execute("file.openDemoProject", json!({})).unwrap();
         s
+    }
+    #[test]
+    fn jarvis_navigation_cannot_retarget_a_spoken_selection() {
+        let mut s = demo();
+        let before = s.project.clone();
+        let q = s.active_sequence().unwrap();
+        let first = q.video_tracks[0].items[0].id;
+        let second = q.video_tracks[0].items[1].id;
+        let mut targeting = s.targeting();
+        targeting.targeted = vec![q.video_tracks[0].id];
+        s.state.targeting.insert(s.state.active_sequence.unwrap(), targeting);
+        s.state.selection_follows_playhead = true;
+        s.execute(
+            "voice.plan",
+            json!({"steps":[
+                {"id":"voice.selectClip","params":{"target":{"ordinal":2,"track":1}}},
+                {"id":"playhead.set","params":{"frame":0}},
+                {"id":"voice.deleteClip","params":{"selected":true}}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(s.playhead(), Tick::ZERO);
+        assert!(s.state.selection_follows_playhead);
+        let q = s.active_sequence().unwrap();
+        assert!(q.find_item(first).is_some());
+        assert!(q.find_item(second).is_none());
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.execute("playhead.set", json!({"frame":0})).unwrap();
+        assert!(s.state.selection.contains(&first));
+    }
+    #[test]
+    fn jarvis_journals_only_the_outer_edit_and_preserves_clean_state_on_rollback() {
+        let mut s = demo();
+        s.saved_revision = s.revision;
+        let before = s.project.clone();
+        let journal = s.journal.clone();
+        let failed = json!({"steps":[
+            {"id":"voice.deleteClip","params":{"target":{"ordinal":2,"track":1}}},
+            {"id":"voice.selectClip","params":{"target":{"ordinal":2,"track":1}}}
+        ]});
+        s.execute("voice.plan", failed).unwrap_err();
+        assert_eq!(s.project, before);
+        assert!(!s.is_dirty());
+        assert_eq!(s.journal, journal);
+        for (cmd, params) in [
+            ("voice.deleteClip", json!({"target":{"ordinal":2,"track":1}})),
+            ("voice.reorder", json!({"target":{"ordinal":2,"track":1},"position":1})),
+            (
+                "voice.plan",
+                json!({"steps":[
+                    {"id":"voice.deleteClip","params":{"target":{"ordinal":2,"track":1}}},
+                    {"id":"voice.reorder","params":{"target":{"ordinal":3,"track":1},"position":"deleted"}}
+                ]}),
+            ),
+        ] {
+            let at = s.journal.len();
+            s.execute(cmd, params.clone()).unwrap();
+            assert!(s.is_dirty());
+            assert_eq!(s.journal.len(), at + 1);
+            assert_eq!(s.journal[at], (cmd.to_owned(), params));
+            let mut replay = demo();
+            for (id, p) in &s.journal[at..] {
+                replay.execute(id, p.clone()).unwrap();
+            }
+            assert_eq!(s.project, replay.project);
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(s.project, before);
+        }
+    }
+
+    #[test]
+    fn jarvis_plan_restores_original_third_to_vacated_start_with_linked_audio() {
+        for position in [json!("deleted"), json!(2)] {
+            let mut s = demo();
+            let before = s.project.clone();
+            let q = s.active_sequence().unwrap().clone();
+            let second = &q.video_tracks[0].items[1];
+            let third = &q.video_tracks[0].items[2];
+            let undo = s.history.undo.len();
+            let p = json!({"steps":[
+                {"id":"playhead.set","params":{"frame":1}},
+                {"id":"voice.selectClip","params":{"target":{"ordinal":2,"track":1}}},
+                {"id":"voice.deleteClip","params":{"selected":true}},
+                {"id":"voice.selectClip","params":{"target":{"ordinal":3}}},
+                {"id":"voice.reorder","params":{"target":{"ordinal":3},"position":position}}
+            ]});
+            s.execute("voice.plan", p).unwrap();
+            let after = s.active_sequence().unwrap();
+            after.check().unwrap();
+            assert_eq!(s.playhead(), s.sequence_rate().tick_of(1));
+            assert_eq!(s.history.undo.len(), undo + 1);
+            assert!(after.find_item(second.id).is_none());
+            assert_eq!(after.find_item(third.id).unwrap().1.start, second.start);
+            assert_eq!(s.state.selection, vec![third.id]);
+            for c in &q.audio_tracks[0].items {
+                if c.link.is_some() && c.link == second.link {
+                    assert!(after.find_item(c.id).is_none());
+                }
+                if c.link.is_some() && c.link == third.link {
+                    assert_eq!(after.find_item(c.id).unwrap().1.start, second.start);
+                }
+            }
+            assert_eq!(after.video_tracks[1], q.video_tracks[1]);
+            assert_eq!(after.audio_tracks[1], q.audio_tracks[1]);
+            let edited = s.project.clone();
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(s.project, before);
+            s.execute("edit.redo", json!({})).unwrap();
+            assert_eq!(s.project, edited);
+        }
+    }
+
+    #[test]
+    fn jarvis_binds_original_ordinals_across_reorder_and_rejects_stale_references() {
+        let mut s = demo();
+        let before = s.project.clone();
+        let second = s.active_sequence().unwrap().video_tracks[0].items[1].id;
+        s.execute(
+            "voice.plan",
+            json!({"steps":[
+                {"id":"voice.reorder","params":{"target":{"ordinal":2,"track":1},"position":1}},
+                {"id":"voice.deleteClip","params":{"target":{"ordinal":2}}}
+            ]}),
+        )
+        .unwrap();
+        assert!(s.active_sequence().unwrap().find_item(second).is_none());
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.project, before);
+        let selection = s.state.selection.clone();
+        let playhead = s.playhead();
+        let undo = s.history.undo.len();
+        for n in [2, 0, u64::MAX] {
+            s.execute(
+                "voice.plan",
+                json!({"steps":[
+                    {"id":"playhead.set","params":{"frame":55}},
+                    {"id":"voice.deleteClip","params":{"target":{"ordinal":2,"track":1}}},
+                    {"id":"voice.reorder","params":{"target":{"ordinal":n},"position":"deleted"}}
+                ]}),
+            )
+            .unwrap_err();
+            assert_eq!(s.project, before);
+            assert_eq!(s.state.selection, selection);
+            assert_eq!(s.playhead(), playhead);
+            assert_eq!(s.history.undo.len(), undo);
+        }
+        s.state.selection.clear();
+        for params in [
+            json!(null),
+            json!({}),
+            json!({"target":{}}),
+            json!({"target":{"track":1}}),
+            json!({"selected":true}),
+            json!({"target":{"atPlayhead":false}}),
+            json!({"target":{"ordinal":1},"selected":true}),
+            json!({"target":{"ordinal":2},"ripple":123}),
+        ] {
+            assert!(s.execute("voice.deleteClip", params).is_err());
+            assert_eq!(s.project, before);
+        }
     }
     #[test]
     fn jarvis_plan_atomic_rollback_and_single_undo() {

@@ -140,15 +140,81 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
     }
     None
 }
-fn ordinal(s: &str) -> Option<i64> {
-    match s {
-        "первый" | "первую" | "первое" | "first" => Some(1),
-        "второй" | "вторую" | "второе" | "second" => Some(2),
-        "третий" | "третью" | "третье" | "third" => Some(3),
-        "четвертый" | "четвертую" | "fourth" => Some(4),
-        "пятый" | "пятую" | "fifth" => Some(5),
-        _ => number(s),
+/// Spoken ordinals, inflected Russian forms, and transcribed suffixes such as "23rd" or "23 й".
+/// Never concatenate unrelated numbers or accept an arbitrary suffix on a digit.
+pub(super) fn ordinal(s: &str) -> Option<i64> {
+    fn unit(s: &str) -> Option<i64> {
+        if let Some(n) = number(s) {
+            return Some(n);
+        }
+        if s.starts_with(|c: char| c.is_ascii_digit()) {
+            let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let n = digits.parse::<i64>().ok()?;
+            let suffix = match (n % 100, n % 10) {
+                (11..=13, _) => "th",
+                (_, 1) => "st",
+                (_, 2) => "nd",
+                (_, 3) => "rd",
+                _ => "th",
+            };
+            return (s.strip_prefix(digits) == Some(suffix)).then_some(n);
+        }
+        let stems = [
+            ("перв", "first", 1),
+            ("втор", "second", 2),
+            ("трет", "third", 3),
+            ("четверт", "fourth", 4),
+            ("пят", "fifth", 5),
+            ("шест", "sixth", 6),
+            ("седьм", "seventh", 7),
+            ("восьм", "eighth", 8),
+            ("девят", "ninth", 9),
+            ("десят", "tenth", 10),
+            ("одиннадцат", "eleventh", 11),
+            ("двенадцат", "twelfth", 12),
+            ("тринадцат", "thirteenth", 13),
+            ("четырнадцат", "fourteenth", 14),
+            ("пятнадцат", "fifteenth", 15),
+            ("шестнадцат", "sixteenth", 16),
+            ("семнадцат", "seventeenth", 17),
+            ("восемнадцат", "eighteenth", 18),
+            ("девятнадцат", "nineteenth", 19),
+            ("двадцат", "twentieth", 20),
+            ("тридцат", "thirtieth", 30),
+            ("сороков", "fortieth", 40),
+            ("пятидесят", "fiftieth", 50),
+            ("шестидесят", "sixtieth", 60),
+            ("семидесят", "seventieth", 70),
+            ("восьмидесят", "eightieth", 80),
+            ("девяност", "ninetieth", 90),
+            ("сот", "hundredth", 100),
+        ];
+        stems.into_iter().find_map(|(ru, en, n)| {
+            let inflected = s.strip_prefix(ru).is_some_and(|tail| {
+                if n == 3 {
+                    matches!(tail, "ий" | "ьего" | "ьему" | "ьем" | "ьим" | "ья" | "ью" | "ьей" | "ье")
+                } else {
+                    matches!(tail, "ый" | "ой" | "ое" | "ую" | "ая" | "ого" | "ому" | "ом" | "ым")
+                }
+            });
+            (s == en || inflected).then_some(n)
+        })
     }
+    let n = if let Some((a, b)) = s.split_once(' ') {
+        if matches!(b, "й" | "м" | "го" | "му" | "ую" | "е" | "ая" | "ой" | "ом" | "ым") {
+            a.parse::<i64>().ok()?
+        } else {
+            let tens = number(a)?;
+            let units = unit(b)?;
+            if !(20..=90).contains(&tens) || tens % 10 != 0 || !(1..=9).contains(&units) || a.chars().any(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            tens.checked_add(units)?
+        }
+    } else {
+        unit(s)?
+    };
+    (1..=10000).contains(&n).then_some(n)
 }
 pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;

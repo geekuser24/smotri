@@ -73,7 +73,7 @@ fn choice(text: &str) -> Option<usize> {
 /// `Some(None)` consumed an unaddressed reply; `None` lets a new addressed command through.
 pub(super) fn reply(j: &mut Jarvis, text: &str, _at: Instant) -> Option<Option<Intent>> {
     let p = j.pending.as_ref()?;
-    let addressed = super::addressed(text);
+    let addressed = super::wake(&j.config.wake_name, text);
     let phrase = addressed.as_deref().unwrap_or(text);
     if matches!(normalize(phrase).as_str(), "отмена" | "не надо" | "отмени выбор" | "cancel" | "never mind" | "стоп" | "stop") {
         j.pending = None;
@@ -137,6 +137,11 @@ pub(super) fn ask_shake(app: &mut FilmcraftApp, intent: &Intent) -> Result<serde
     app.jarvis.feedback = prompt.into();
     app.jarvis.armed = None;
     let question = if russian { "Какую тряску добавить?" } else { "Which shake would you like?" };
+    if matches!(app.jarvis.config.provider.as_str(), "local" | "live" | "gpt" | "whisper")
+        || app.jarvis.config.provider == "auto" && app.jarvis.host.as_ref().is_some_and(|h| !h.has_key())
+    {
+        return Ok(serde_json::Value::Null);
+    }
     let spoken = app.jarvis.host.as_mut().ok_or_else(|| "Speech replies require the desktop app".to_string()).and_then(|h| h.speak(question));
     match spoken {
         Ok(()) => {

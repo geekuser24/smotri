@@ -10,6 +10,7 @@ use filmcraft_media::cancel::with_draft;
 
 #[test]
 fn draft_playback_never_reaches_exports() {
+    let _guard = crate::DRAFT_STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ff = filmcraft_testkit::require_ffmpeg!();
     // B-pyramid: references and non-reference B pictures (the ones draft mode leaves unfiltered)
     let Some(file) = fixture(

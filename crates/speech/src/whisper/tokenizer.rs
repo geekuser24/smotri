@@ -2,8 +2,8 @@
 //! vocabulary entry is a string of "printable" stand-in characters, one per byte, using the
 //! GPT-2 byte↔unicode table; special tokens are listed separately as added tokens).
 //!
-//! Only decoding is needed (Whisper produces tokens; we never encode text), so the BPE merges are
-//! not used.
+//! For voice commands, short fixed vocabulary hints also use the multilingual
+//! vocabulary's byte-pair merge ranks.
 
 use std::collections::HashMap;
 
@@ -42,7 +42,7 @@ fn unicode_to_byte() -> HashMap<char, u8> {
             n += 1;
         }
     }
-    bs.iter().zip(&cs).map(|(&b, &c)| (char::from_u32(c).expect("valid"), b as u8)).collect()
+    bs.iter().zip(&cs).filter_map(|(&b, &c)| Some((char::from_u32(c)?, b as u8))).collect()
 }
 
 impl Tokenizer {
@@ -113,6 +113,20 @@ impl Tokenizer {
         self.bytes.get(id as usize).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Encode a short previous-text hint for the multilingual Whisper vocabulary.
+    /// The special start-of-previous-text token is separate from the text bytes.
+    pub(super) fn previous_text(&self, hint: &str) -> Option<Vec<u32>> {
+        let start = *self.special.get("<|startofprev|>")?;
+        if hint.is_empty() || hint.len() > 192 || self.bytes.len() > 65_536 {
+            return None;
+        }
+        let ranks: HashMap<_, _> =
+            self.bytes.iter().enumerate().filter(|(id, b)| !b.is_empty() && *id < self.eot as usize).map(|(id, b)| (b.as_slice(), id as u32)).collect();
+        let mut ids = vec![start];
+        ids.extend(encode_hint(hint.as_bytes(), &ranks)?);
+        (ids.len() <= 65).then_some(ids)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let b: Vec<u8> = ids.iter().flat_map(|&i| self.token_bytes(i).iter().copied()).collect();
         String::from_utf8_lossy(&b).into_owned()
@@ -125,19 +139,17 @@ impl Tokenizer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sparse_huge_vocab_id_is_rejected_before_allocation() {
-        let json = format!(r#"{{"model":{{"vocab":{{"x":{}}}}},"added_tokens":[]}}"#, MAX_VOCAB_ID + 1);
-        let error = match Tokenizer::from_json(&json) {
-            Err(error) => error,
-            Ok(_) => panic!("huge sparse vocabulary was accepted"),
-        };
-        assert!(error.to_string().contains("vocab id is too large"));
+// Merge the lowest-ranked adjacent pair until no pair remains. The pinned
+// multilingual vocabulary's ordinary token ids are its merge ranks. Offsets
+// refer to raw bytes: a token boundary can split a UTF-8 character.
+fn encode_hint(bytes: &[u8], ranks: &HashMap<&[u8], u32>) -> Option<Vec<u32>> {
+    let mut offsets: Vec<_> = (0..=bytes.len()).collect();
+    let rank = |a, b| ranks.get(bytes.get(a..b)?).copied();
+    while let Some((i, _)) = offsets.windows(3).enumerate().filter_map(|(i, span)| Some((i, rank(*span.first()?, *span.last()?)?))).min_by_key(|&(_, r)| r) {
+        // The middle offset of this three-element window is always present.
+        offsets.remove(i + 1);
     }
+    offsets.windows(2).map(|span| rank(*span.first()?, *span.last()?)).collect()
 }
 
 /// Group text tokens into words: a token whose text starts with a space starts a new word;
@@ -185,4 +197,26 @@ pub fn group_words(tok: &Tokenizer, ids: &[u32]) -> Vec<(String, std::ops::Range
         groups.push((pre, start..ids.len()));
     }
     groups.into_iter().map(|(b, r)| (String::from_utf8_lossy(&b).trim().to_string(), r)).filter(|(t, _)| !t.is_empty()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hint_merges_follow_rank_and_preserve_utf8_bytes() {
+        let ranks = HashMap::from([(b"a".as_slice(), 1), (b"ab", 8), (b"bc", 5), ("я".as_bytes(), 9)]);
+        assert_eq!(encode_hint("abcя".as_bytes(), &ranks), Some(vec![1, 5, 9]));
+        assert_eq!(encode_hint("abc?".as_bytes(), &ranks), None);
+    }
+
+    #[test]
+    fn sparse_huge_vocab_id_is_rejected_before_allocation() {
+        let json = format!(r#"{{"model":{{"vocab":{{"x":{}}}}},"added_tokens":[]}}"#, MAX_VOCAB_ID + 1);
+        let error = match Tokenizer::from_json(&json) {
+            Err(error) => error,
+            Ok(_) => panic!("huge sparse vocabulary was accepted"),
+        };
+        assert!(error.to_string().contains("vocab id is too large"));
+    }
 }

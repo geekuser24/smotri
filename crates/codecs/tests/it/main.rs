@@ -1,3 +1,6 @@
+// Both draft playback tests compare the same process-wide GOP counters.
+static DRAFT_STATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 mod aac_channels_oracle;
 mod adts_file;
 mod common;

@@ -50,6 +50,7 @@ fn check(name: &str, args: &[&str], w: usize, h: usize) {
 /// One test (the GOP cache statistics are process-wide, so the codecs run one after another).
 #[test]
 fn draft_playback_never_reaches_exports() {
+    let _guard = crate::DRAFT_STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     vp9();
     hevc();
     av1();

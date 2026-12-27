@@ -3,9 +3,10 @@ use super::{near_phrase, normalize};
 mod conversation;
 #[path = "natural.rs"]
 mod natural;
-use crate::{i18n::Language, menus};
+#[path = "registry.rs"]
+mod registry;
+pub(super) use registry::{button_name, catalog};
 use serde_json::{Value, json};
-use std::sync::OnceLock;
 
 pub(super) const COMMANDS: &[(&str, &[&str])] = &[
     ("voice.shakerHit", &["поставь ключ удара", "добавь ключ шейкера", "удар шейкера здесь", "add shaker hit", "trigger shaker here"]),
@@ -183,42 +184,6 @@ impl Intent {
     }
 }
 
-/// The catalog comes from the same registries as menus and shortcuts. Internal parameter-only
-/// APIs are not promoted to spoken commands; UI dialogs still collect their own parameters.
-pub(super) struct Entry {
-    pub id: &'static str,
-    pub phrases: Vec<String>,
-}
-pub(super) fn catalog() -> &'static [Entry] {
-    static CATALOG: OnceLock<Vec<Entry>> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let mut out: Vec<Entry> = Vec::new();
-        let mut add = |id: &'static str, label: &str, menu: &[&str]| {
-            let mut phrases = vec![normalize(label), normalize(Language::Ru.tr(label))];
-            if !menu.is_empty() {
-                for lang in [Language::En, Language::Ru] {
-                    let path = menu.iter().copied().chain(std::iter::once(label)).map(|s| lang.tr(s)).collect::<Vec<_>>().join(" ");
-                    phrases.push(normalize(&path));
-                }
-            }
-            phrases.sort();
-            phrases.dedup();
-            out.push(Entry { id, phrases });
-        };
-        for c in filmcraft_engine::command_specs() {
-            if !c.menu.is_empty() || (c.params == "{}" && c.shortcut.is_some()) {
-                add(c.id, c.label, c.menu);
-            }
-        }
-        for c in menus::UI_COMMANDS.iter().chain(crate::panels::keyboard::COMMANDS) {
-            if !c.menu.is_empty() || c.shortcut.is_some() {
-                add(c.id, c.label, c.menu);
-            }
-        }
-        out
-    })
-}
-
 fn unique(mut ids: impl Iterator<Item = &'static str>) -> Option<&'static str> {
     let first = ids.next()?;
     ids.all(|id| id == first).then_some(first)
@@ -232,6 +197,18 @@ pub(super) fn command(text: &str) -> Option<&'static str> {
 }
 
 pub(super) fn parse(text: &str) -> Option<Intent> {
+    // An explicit button request is literal. In particular "press X then Y" must not
+    // be split into clauses or matched by keeping only a recognized prefix.
+    if text.chars().take(513).count() > 512 {
+        return None;
+    }
+    let normalized = normalize(text);
+    if registry::button_name(&normalized).is_some() {
+        return parse_single(text);
+    }
+    if matches!(normalized.as_str(), "вы дели все" | "вы дели все клипы") {
+        return Some(Intent::new("edit.selectAll", json!({})));
+    }
     conversation::parse(text)
 }
 fn parse_single(text: &str) -> Option<Intent> {
@@ -248,6 +225,9 @@ fn parse_single(text: &str) -> Option<Intent> {
     if phrase.is_empty() {
         return None;
     }
+    if let Some(button) = registry::button_name(&phrase) {
+        return registry::lookup(button).flatten();
+    }
     if let Some(intent) = numeric(&phrase) {
         return Some(intent);
     }
@@ -261,11 +241,8 @@ fn parse_single(text: &str) -> Option<Intent> {
     if let Some(intent) = natural::parse(&phrase) {
         return Some(intent);
     }
-    // Names from menus can be qualified by their full menu path to resolve ambiguity.
-    let menu_phrase = phrase.strip_prefix("команда ").or_else(|| phrase.strip_prefix("command ")).unwrap_or(&phrase);
-    let matches: Vec<_> = catalog().iter().filter(|e| e.phrases.iter().any(|p| p == menu_phrase)).map(|e| e.id).collect();
-    if !matches.is_empty() {
-        return unique(matches.into_iter()).map(|id| Intent::new(id, json!({})));
+    if let Some(result) = registry::lookup(&phrase) {
+        return result;
     }
     for suffix in [
         " this clip",
@@ -384,13 +361,14 @@ fn numeric(s: &str) -> Option<Intent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menus;
     #[test]
     fn every_alias_has_a_real_command_and_exact_match() {
         for (id, aa) in COMMANDS {
             assert!(
                 id.starts_with("jarvis.")
                     || filmcraft_engine::find_command(id).is_some()
-                    || menus::UI_COMMANDS.iter().any(|c| c.id == *id)
+                    || menus::UI_COMMANDS.iter().chain(crate::panels::keyboard::COMMANDS).any(|c| c.id == *id)
                     || id.strip_prefix("window.panel.").is_some_and(|p| crate::dock::PanelKind::from_name(p).is_some()),
                 "{id}"
             );
@@ -398,7 +376,7 @@ mod tests {
                 assert_eq!(command(a), Some(*id), "{a}");
             }
         }
-        println!("{} curated voice actions; {} menu/shortcut entries", COMMANDS.len(), catalog().len());
+        println!("{} curated voice actions; {} menu/shortcut entries", COMMANDS.len(), catalog().entries.len());
     }
     #[test]
     fn parameterized_commands_preserve_numbers_units_and_direction() {
@@ -454,19 +432,5 @@ mod tests {
         ] {
             assert_eq!(command(phrase), None, "{phrase}");
         }
-    }
-    #[test]
-    fn unique_menu_paths_resolve_in_both_languages() {
-        let mut tested = 0;
-        for entry in catalog() {
-            for phrase in &entry.phrases {
-                let ids: Vec<_> = catalog().iter().filter(|e| e.phrases.contains(phrase)).map(|e| e.id).collect();
-                let expected = unique(ids.into_iter());
-                // Explicit "command" bypasses conversational aliases, while ambiguity stays rejected.
-                assert_eq!(command(&format!("command {phrase}")), expected, "{}: {phrase}", entry.id);
-                tested += 1;
-            }
-        }
-        println!("{tested} bilingual registry phrases verified");
     }
 }

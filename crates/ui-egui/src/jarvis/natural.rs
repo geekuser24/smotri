@@ -4,36 +4,79 @@ use crate::i18n::Language;
 use filmcraft_project::effect::{effect_defs, find_effect};
 use serde_json::{Value, json};
 
-fn ordinal(s: &str) -> Option<u64> {
-    match s {
-        "первого" | "первым" | "первое" | "первый" | "первом" | "первой" | "первую" | "first" => Some(1),
-        "второго" | "вторым" | "второе" | "второй" | "втором" | "вторую" | "second" => Some(2),
-        "третьего" | "третьим" | "третье" | "третий" | "третьем" | "третьей" | "третью" | "third" => Some(3),
-        "четвертого" | "четвертым" | "четвертое" | "четвертый" | "четвертой" | "fourth" => Some(4),
-        "пятого" | "пятым" | "пятое" | "пятый" | "пятой" | "fifth" => Some(5),
-        "шестой" | "sixth" => Some(6),
-        "седьмой" | "seventh" => Some(7),
-        "восьмой" | "eighth" => Some(8),
-        "девятый" | "ninth" => Some(9),
-        "десятый" | "tenth" => Some(10),
-        _ => super::number(s).and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0 && *n <= 10000),
+use super::super::workflows::ordinal;
+
+fn ordinal_at(w: &[&str], i: usize) -> Option<(i64, usize)> {
+    let a = w.get(i)?;
+    if let Some(b) = w.get(i.checked_add(1)?)
+        && let Some(n) = ordinal(&format!("{a} {b}"))
+    {
+        return Some((n, 2));
     }
+    Some((ordinal(a)?, 1))
 }
+
 pub(super) fn target(s: &str) -> Option<Value> {
     let w: Vec<_> = s.split_whitespace().collect();
     let mut t = json!({});
+    // Keep an explicit media kind even when video is the default in the
+    // resulting command. A later track label must agree with it.
+    let mut kind = None;
+    let mut specify = |next: &'static str| {
+        if kind.is_some_and(|k| k != next) {
+            return None;
+        }
+        kind = Some(next);
+        Some(())
+    };
     let mut i = 0;
     while let Some(word) = w.get(i).copied() {
         match word {
-            "его" | "этот" | "выделенный" | "it" | "selected" | "на" | "on" | "the" | "клип" | "клипа" | "клипе" | "clip" | "номер" =>
-                {}
+            "на" | "on" | "номер" | "number" if w.get(i + 1).is_none() => return None,
+            "его"
+            | "этот"
+            | "выделенный"
+            | "it"
+            | "selected"
+            | "на"
+            | "on"
+            | "the"
+            | "клип"
+            | "клипа"
+            | "клипе"
+            | "клипом"
+            | "clip"
+            | "номер"
+            | "number"
+            | "ролик"
+            | "ролика"
+            | "ролике"
+            | "фрагмент"
+            | "фрагмента"
+            | "фрагменте" => {}
             "видео" | "video" | "аудио" | "audio" | "дорожке" | "дорожка" | "track" => {
                 if matches!(word, "аудио" | "audio") {
+                    specify("audio")?;
                     t["kind"] = json!("audio");
+                } else if matches!(word, "видео" | "video") {
+                    specify("video")?;
                 }
-                if let Some(n) = w.get(i + 1).and_then(|s| ordinal(s)) {
+                let numbered = matches!(w.get(i + 1), Some(&"номер" | &"number"));
+                let offset = usize::from(numbered);
+                if let Some((n, len)) = ordinal_at(&w, i + 1 + offset) {
+                    if t.get("track").is_some() {
+                        return None;
+                    }
                     t["track"] = json!(n);
-                    i += 1;
+                    i += len + offset;
+                } else {
+                    let next = w.get(i + 1)?;
+                    if numbered
+                        || (matches!(word, "дорожке" | "дорожка" | "track")
+                            && next.strip_prefix('v').or_else(|| next.strip_prefix('a')).and_then(ordinal).is_none())
+                    {
+                        return None;
+                    }
                 }
             }
             "под" if w.get(i + 1) == Some(&"курсором") => {
@@ -61,15 +104,31 @@ pub(super) fn target(s: &str) -> Option<Value> {
                 break;
             }
             _ => {
+                if matches!(word.chars().next(), Some('v' | 'a')) && t.get("track").is_some() {
+                    return None;
+                }
                 if let Some(n) = word.strip_prefix('v').and_then(ordinal) {
+                    specify("video")?;
                     t["track"] = json!(n);
                     t["kind"] = json!("video");
                 } else if let Some(n) = word.strip_prefix('a').and_then(ordinal) {
+                    specify("audio")?;
                     t["track"] = json!(n);
                     t["kind"] = json!("audio");
                 } else {
-                    let n = ordinal(word)?;
-                    if w.get(i + 1).is_some_and(|s| matches!(*s, "дорожке" | "дорожка" | "track")) {
+                    let (n, len) = ordinal_at(&w, i)?;
+                    i += len - 1;
+                    if let Some(&next @ ("дорожке" | "дорожка" | "track" | "видеодорожке" | "аудиодорожке")) = w.get(i + 1)
+                    {
+                        if t.get("track").is_some() {
+                            return None;
+                        }
+                        if next == "аудиодорожке" {
+                            specify("audio")?;
+                            t["kind"] = json!("audio");
+                        } else if next == "видеодорожке" {
+                            specify("video")?;
+                        }
                         t["track"] = json!(n);
                         i += 2;
                         continue;
@@ -82,6 +141,9 @@ pub(super) fn target(s: &str) -> Option<Value> {
             }
         }
         i += 1;
+    }
+    if t.get("atPlayhead").is_some() && (t.get("ordinal").is_some() || t.get("name").is_some()) {
+        return None;
     }
     Some(t)
 }
@@ -212,15 +274,13 @@ fn seconds_number(s: &str) -> Option<f64> {
         _ => super::number(s).map(|n| n as f64),
     }
 }
-fn editing_action(s: &str) -> Option<Intent> {
-    for verb in ["сделай", "поставь", "перемести"] {
-        if let Some((source, dest)) = s.split_once(&format!(" клип {verb} "))
-            && let Some(n) = ordinal(dest)
-        {
-            return Some(Intent::new("voice.reorder", json!({"target":target(source)?,"position":n})));
-        }
-    }
+#[path = "clip_actions.rs"]
+mod clip_actions;
 
+fn editing_action(s: &str) -> Option<Intent> {
+    if let Some(i) = clip_actions::parse(s) {
+        return Some(i);
+    }
     for prefix in ["разрежь ", "разрезать ", "раздели ", "разделить ", "split ", "cut "] {
         if let Some(rest) = s.strip_prefix(prefix) {
             for suffix in ["пополам", "по центру", "посередине", "посредине", "in half", "at center"] {
@@ -234,27 +294,6 @@ fn editing_action(s: &str) -> Option<Intent> {
     for prefix in ["сделай чтобы сначала шел ", "сначала поставь ", "put first "] {
         if let Some(t) = s.strip_prefix(prefix) {
             return Some(Intent::new("voice.reorder", json!({"target":target(t)?,"position":1})));
-        }
-    }
-    for prefix in ["поставь ", "перемести ", "передвинь ", "сделай ", "move ", "put ", "make "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            for sep in [" клип ", " clip "] {
-                if let Some((source, dest)) = rest.split_once(sep) {
-                    let dest = dest
-                        .trim_start_matches("на ")
-                        .trim_start_matches("в ")
-                        .trim_start_matches("to ")
-                        .trim_end_matches(" место")
-                        .trim_end_matches(" position");
-                    if let Some(n) = if matches!(dest, "начало" | "начале" | "самое начало" | "начало первого" | "start") {
-                        Some(1)
-                    } else {
-                        ordinal(dest)
-                    } {
-                        return Some(Intent::new("voice.reorder", json!({"target":target(source)?,"position":n})));
-                    }
-                }
-            }
         }
     }
     for prefix in ["сделай ", "оставь ", "обрежь ", "сократи ", "установи длительность ", "set duration ", "trim ", "make "]
@@ -360,12 +399,12 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
             }
         }
     }
-    for prefix in ["выдели ", "выбери ", "выделить ", "select "] {
+    for prefix in ["выдели ", "выбери ", "выделить ", "выбрать ", "отметь ", "select ", "choose ", "highlight "] {
         if let Some(rest) = s.strip_prefix(prefix) {
-            if !rest.contains("клип") && !rest.contains("clip") {
+            let t = target(rest)?;
+            if !rest.split_whitespace().any(|w| matches!(w, "клип" | "clip" | "фрагмент" | "ролик")) && t.get("ordinal").is_none() {
                 return None;
             }
-            let t = target(rest)?;
             return Some(Intent::new("voice.selectClip", json!({"target":if t.as_object()?.is_empty(){json!({"atPlayhead":true})}else{t}})));
         }
     }

@@ -21,6 +21,7 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      toolchain: "1.99.0"
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: abb83316d96aa59c1cf64784289e378fe9fa5695
       timeout-minutes: 120

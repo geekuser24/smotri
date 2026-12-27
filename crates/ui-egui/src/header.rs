@@ -123,8 +123,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // Voice control: microphone toggle only; credentials live in Settings → Jarvis.
     let mut title_right = wr.min.x - 12.0;
     if app.session.prefs.jarvis.enabled {
-        let label = tl!("Jarvis");
-        let g = p.layout_no_wrap(label.to_string(), Tokens::ui(12.0), Color32::WHITE);
+        let name = &app.session.prefs.jarvis.wake_name;
+        let label = if name.is_empty() { tl!("Jarvis") } else { name.as_str() };
+        let short = if label.chars().count() > 16 { format!("{}…", label.chars().take(15).collect::<String>()) } else { label.to_string() };
+        let g = p.layout_no_wrap(short, Tokens::ui(12.0), Color32::WHITE);
         let w = g.size().x + 34.0;
         let r = Rect::from_min_size(pos2(wr.min.x - w - 14.0, rect.center().y - 12.0), vec2(w, 24.0));
         let resp =

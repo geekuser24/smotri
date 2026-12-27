@@ -391,7 +391,7 @@
 	Close the dialog before using editor voice commands	Закройте диалог перед выполнением голосовых команд редактора
 	Command executed	Команда выполнена
 	Voice examples: forward 10 frames; speed 50 percent; louder 3 db; lock track video 1.	Примеры: вперед на 10 кадров; скорость 50 процентов; громче на 3 дб; заблокируй дорожку видео 1.
-	Menu commands also accept their English or Russian menu name. Dialogs still require manual input.	Команды меню также доступны по их русским и английским названиям. Поля диалогов пока заполняются вручную.
+	Menu commands also accept their English or Russian menu name. Dialogs still require manual input.	Можно произносить названия пунктов меню. Диалоговые окна требуют ручного ввода.
 	Close this dialog with its Cancel button	Закройте этот диалог его кнопкой «Отмена»
 	Search voice commands	Поиск голосовых команд
 
@@ -3839,3 +3839,53 @@
 	Add an enabled key to zoom in and a disabled key to zoom out. Move the keys to change timing.	Поставьте ключ с галочкой для приближения и ключ без галочки для отдаления. Перемещайте ключи, чтобы менять время.
 
 	Import Project…	Импортировать проект…
+	Voice actions	Голосовые команды
+	Exact phrases	Точные фразы
+	Save the current project before creating or replacing it.	Сохрани текущий проект перед созданием или заменой.
+	Automatic · ElevenLabs or local	Авто · ElevenLabs или локально
+	Local · Whisper base	Локально · Whisper base
+	ElevenLabs · Scribe v2 Realtime	ElevenLabs · Scribe v2 Realtime
+	OpenAI · GPT Live Transcribe	OpenAI · GPT Live Transcribe
+	OpenAI · GPT Transcribe	OpenAI · GPT Transcribe
+	OpenAI · Whisper 1	OpenAI · Whisper 1
+	Wake name	Имя для обращения
+	Reset name	Сбросить имя
+	Speech recognition	Распознавание речи
+	Starting speech recognition…	Запускаю распознавание…
+	Listening	Слушаю
+	Install Whisper base	Скачать Whisper base
+	Whisper base is installed	Whisper base установлен
+	Verify and repair	Проверить и восстановить
+	Install Whisper base in Settings → Jarvis	Скачай Whisper base в разделе «Настройки → Джарвис»
+	Set the OpenAI API key in Settings → Jarvis	Укажи ключ OpenAI в разделе «Настройки → Джарвис»
+	Preview voice command	Проверить голосовую команду
+	Confirm command chains	Подтверждать цепочки команд
+	Use OpenAI for unrecognized requests	Разбирать непонятные фразы с помощью OpenAI
+	Use a name of up to four words and 32 characters	Введи имя длиной до четырёх слов и 32 символов
+	Microphone audio streams to ElevenLabs while listening.	Пока микрофон включён, звук передаётся в ElevenLabs.
+	Whisper recognizes speech on this computer. No API key required.	Whisper распознаёт речь на этом устройстве без ключа API.
+	Speech streams to OpenAI. A pause ends the command.	Речь передаётся в OpenAI в реальном времени. Пауза завершает команду.
+	Each spoken phrase is sent to OpenAI after a pause.	После паузы запись фразы отправляется в OpenAI.
+	Only unmatched addressed text goes to GPT for interpretation. Review and confirm before editing. API fees may apply.	Если команда непонятна, её текст отправляется в GPT. Перед изменениями нужно подтвердить действия. Запросы могут быть платными.
+	Shared with Vertical Videos. OK saves the key. Cancel discards changes.	Общий ключ с разделом «Вертикальные видео». Нажми ОК для сохранения.
+	Test a phrase without making changes	Проверка фразы без изменений в проекте
+	No exact match. Try another phrase.	Команда не распознана. Попробуй другую формулировку.
+	Delete clip	Удалить клип
+	Select clip	Выделить клип
+	Move to the deleted clip’s start	Перенести на место удалённого клипа
+	Move clip	Переместить клип
+	Split in half	Разрезать пополам
+	Effect parameter	Параметр эффекта
+	Go to frame	Перейти к кадру
+	Preparing a suggestion…	Готовлю предложение…
+	Timeline changed. Repeat your request.	Монтаж или выделение изменились. Повтори команду.
+	Check the selection and repeat your request.	Проверь выделение и повтори команду.
+	Review voice actions	Подтверждение действий
+	Say “confirm” or “cancel” within 30 seconds.	Скажи «подтверждаю» или «отмена» в течение 30 секунд.
+	Confirm	Подтвердить
+	Unclear or unsupported voice command. Please rephrase.	Команда непонятна или не поддерживается. Скажи иначе.
+	Configure an OpenAI API key	Добавь ключ API OpenAI
+	OpenAI rejected transcription. Check the key, model access and quota.	OpenAI отклонил запрос. Проверь ключ, доступ к модели и баланс.
+	Model installation interrupted	Установка модели прервана
+	Voice request too long. Use shorter phrases and reconnect.	Слишком длинная команда. Включи микрофон снова и скажи короче.
+	Voice Delete Clip	Удалить клип голосом

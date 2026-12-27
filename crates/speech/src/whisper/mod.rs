@@ -63,7 +63,39 @@ impl Whisper {
     /// Load a model directory (`config.json`, `generation_config.json`, `tokenizer.json`,
     /// `model.safetensors`).
     pub fn load(dir: &Path, id: &str) -> Result<Self, SpeechError> {
-        let read = |n: &str| std::fs::read(dir.join(n)).map_err(|e| SpeechError::Model(format!("{}: {e}", dir.join(n).display())));
+        Self::from_files(id, |n| std::fs::read(dir.join(n)).map_err(|e| SpeechError::Model(format!("{}: {e}", dir.join(n).display()))))
+    }
+
+    /// Read and authenticate the exact bytes used for inference, even if a concurrent
+    /// model installation replaces the path. Only built-in catalogue models are accepted.
+    pub fn load_verified(models_dir: &Path, id: &str) -> Result<Self, SpeechError> {
+        use sha2::Digest;
+        use std::io::Read;
+
+        let info = crate::models::find(id).ok_or_else(|| SpeechError::UnknownModel(id.to_owned()))?;
+        let dir = crate::models::model_dir(models_dir, info);
+        Self::from_files(id, |name| {
+            let file = info.files.iter().find(|f| f.name == name).ok_or_else(|| SpeechError::Model(format!("unknown artifact {name}")))?;
+            let path = dir.join(name);
+            // Reject non-files (e.g. a FIFO) before opening a potentially blocking handle.
+            let meta = path.metadata().map_err(|e| SpeechError::Io(format!("{name}: {e}")))?;
+            if !meta.is_file() || meta.len() != file.size {
+                return Err(SpeechError::Model(format!("{name}: invalid file size")));
+            }
+            let input = std::fs::File::open(&path).map_err(|e| SpeechError::Io(format!("{name}: {e}")))?;
+            let size = usize::try_from(file.size).map_err(|_| SpeechError::Model(format!("{name}: file too large")))?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).map_err(|_| SpeechError::Model(format!("{name}: not enough memory")))?;
+            data.resize(size, 0);
+            input.take(file.size).read_exact(&mut data)?;
+            if format!("{:x}", sha2::Sha256::digest(&data)) != file.sha256 {
+                return Err(SpeechError::Model(format!("{name}: checksum mismatch")));
+            }
+            Ok(data)
+        })
+    }
+
+    fn from_files(id: &str, read: impl Fn(&str) -> Result<Vec<u8>, SpeechError>) -> Result<Self, SpeechError> {
         let cfg: Config = serde_json::from_slice(&read("config.json")?).map_err(|e| SpeechError::Model(format!("config.json: {e}")))?;
         let gen_cfg: serde_json::Value = serde_json::from_slice(&read("generation_config.json")?).unwrap_or_default();
         let tok = Tokenizer::from_json(&String::from_utf8_lossy(&read("tokenizer.json")?))?;
@@ -97,17 +129,80 @@ impl Whisper {
         w
     }
 
-    fn detect_language(&self, m: &mut Model, xa: &Tensor) -> Result<String, SpeechError> {
+    /// Recognise a single VAD-delimited utterance, at most 30 seconds, without
+    /// timestamp alignment or speaker analysis. Prefer the supplied languages
+    /// only when scores are close; other languages remain available.
+    pub fn transcribe_phrase(&self, audio: &[f32], preferred: &[&str], wake_name: &str) -> Result<String, SpeechError> {
+        const WINDOW: usize = N_FRAMES * SAMPLES_PER_FRAME;
+        if audio.len() > WINDOW || audio.iter().any(|s| !s.is_finite()) {
+            return Err(SpeechError::Model("expected up to 30 seconds of finite 16 kHz audio".into()));
+        }
+        if audio.iter().all(|s| *s == 0.0) {
+            return Ok(String::new());
+        }
+        let mut m = self.model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Keep a quiet tail and at least eight seconds of context. The encoder
+        // selects the matching prefix of its positional embeddings.
+        let mut padded = audio.to_vec();
+        let second = crate::SAMPLE_RATE as usize;
+        padded.resize(audio.len().saturating_add(second).clamp(8 * second, WINDOW), 0.0);
+        let bins = m.cfg.num_mel_bins;
+        let (frames, mel) = crate::mel::log_mel(&padded, bins);
+        let x = Tensor::from_vec(mel, (1, bins, frames), &m.device).map_err(merr)?;
+        let xa = m.encoder.forward(&x).map_err(merr)?;
+        let mut prompt = vec![self.tok.sot];
+        if self.tok.multilingual() {
+            let (lang, silence) = self.detect_language(&mut m, &xa, preferred)?;
+            // Evaluate silence before supplying any vocabulary. Previous-text
+            // hints condition spelling but are never part of the decoded answer.
+            if !silence.is_finite() || silence > 0.6 {
+                return Ok(String::new());
+            }
+            let hint = match lang.as_str() {
+                "ru" => " Джарвис. Монтаж: клип, аудио, дорожка, видео, маркер, выдели, разрежь, подвинь, сними выделение, децибел.",
+                "en" => " Jarvis. Video editor: cut, copy, paste, undo, select, delete, scale, marker, timeline.",
+                _ => "",
+            };
+            let custom;
+            let hint = if !wake_name.is_empty() && wake_name.len() <= 128 && !wake_name.chars().any(char::is_control) {
+                let vocabulary = hint.split_once('.').map(|(_, v)| v).unwrap_or("");
+                custom = if wake_name.len().saturating_add(vocabulary.len()) > 190 { format!(" {wake_name}.") } else { format!(" {wake_name}.{vocabulary}") };
+                &custom
+            } else {
+                hint
+            };
+            if let Some(mut history) = self.tok.previous_text(hint) {
+                history.push(self.tok.sot);
+                prompt = history;
+            }
+            let token = self.tok.language_token(&lang).ok_or_else(|| SpeechError::Model("unknown language token".into()))?;
+            prompt.extend([token, self.tok.transcribe]);
+        }
+        prompt.push(self.tok.no_timestamps);
+        let (tokens, avg, no_speech) = self.decode_window(&mut m, &xa, &prompt)?;
+        if no_speech > 0.6 || !avg.is_finite() || avg < -1.0 {
+            return Ok(String::new());
+        }
+        Ok(self.tok.decode(&tokens).trim().to_owned())
+    }
+
+    fn detect_language(&self, m: &mut Model, xa: &Tensor, preferred: &[&str]) -> Result<(String, f32), SpeechError> {
         m.decoder.reset();
         let (logits, _) = m.decoder.forward(&[self.tok.sot], xa, false, None).map_err(merr)?;
         let l = Model::last_logits(&logits).map_err(merr)?;
-        let best = self.tok.languages.iter().max_by(|a, b| l[a.1 as usize].total_cmp(&l[b.1 as usize])).map(|x| x.0.clone());
-        Ok(best.unwrap_or_else(|| "en".into()))
+        let scores = self.tok.languages.iter().filter_map(|(lang, token)| {
+            let logit = l.get(*token as usize)?;
+            let bias = if preferred.contains(&lang.as_str()) { std::f32::consts::LN_2 } else { 0.0 };
+            Some((lang, *logit + bias))
+        });
+        let (lang, _) = scores.max_by(|a, b| a.1.total_cmp(&b.1)).ok_or_else(|| SpeechError::Model("no language tokens".into()))?;
+        let silence = self.tok.no_speech.map(|ns| softmax_at(&l, ns as usize)).unwrap_or(0.0);
+        Ok((lang.clone(), silence))
     }
 
     /// Apply the timestamp rules and suppression to `logits` for the next token after `seq`
     /// (sampled tokens of this window, prompt excluded).
-    fn constrain(&self, logits: &mut [f32], seq: &[u32], max_ts: Option<u32>) {
+    fn constrain(&self, logits: &mut [f32], seq: &[u32], max_ts: Option<u32>, text_only: bool) {
         let tb = self.tok.timestamp_begin as usize;
         let ninf = f32::NEG_INFINITY;
         for &s in &self.suppress {
@@ -121,6 +216,12 @@ impl Whisper {
                     *v = ninf;
                 }
             }
+        }
+        if text_only {
+            if let Some(timestamps) = logits.get_mut(tb..) {
+                timestamps.fill(ninf);
+            }
+            return;
         }
         let last_ts = seq.last().is_some_and(|&t| self.tok.is_timestamp(t));
         let penult_ts = seq.len() < 2 || self.tok.is_timestamp(seq[seq.len() - 2]);
@@ -164,19 +265,23 @@ impl Whisper {
     /// log-probability and the no-speech probability.
     fn decode_window(&self, m: &mut Model, xa: &Tensor, prompt: &[u32]) -> Result<(Vec<u32>, f32, f32), SpeechError> {
         m.decoder.reset();
+        let text_only = prompt.last() == Some(&self.tok.no_timestamps);
         let mut seq: Vec<u32> = Vec::new();
         let (logits, _) = m.decoder.forward(prompt, xa, true, None).map_err(merr)?;
         // no-speech probability from the start-of-transcript position
-        let first = logits.get(0).and_then(|l| l.get(0)).and_then(|l| l.to_vec1::<f32>()).map_err(merr)?;
+        let sot = prompt.iter().position(|t| *t == self.tok.sot).ok_or_else(|| SpeechError::Model("missing start-of-transcript token".into()))?;
+        let first = logits.get(0).and_then(|l| l.get(sot)).and_then(|l| l.to_vec1::<f32>()).map_err(merr)?;
         let no_speech = self.tok.no_speech.map(|ns| softmax_at(&first, ns as usize)).unwrap_or(0.0);
         let mut cur = Model::last_logits(&logits).map_err(merr)?;
         let mut sum_lp = 0f32;
+        let mut complete = false;
         for _ in 0..MAX_TOKENS.min(m.cfg.max_target_positions / 2) {
             let lp = log_softmax(&cur);
-            self.constrain(&mut cur, &seq, Some(50));
+            self.constrain(&mut cur, &seq, Some(50), text_only);
             let next = argmax(&cur);
-            sum_lp += lp[next as usize];
+            sum_lp += lp.get(next as usize).ok_or_else(|| SpeechError::Model("empty decoder logits".into()))?;
             if next == self.tok.eot {
+                complete = true;
                 break;
             }
             seq.push(next);
@@ -185,6 +290,10 @@ impl Whisper {
             }
             let (logits, _) = m.decoder.forward(&[next], xa, true, None).map_err(merr)?;
             cur = Model::last_logits(&logits).map_err(merr)?;
+        }
+        // Never hand an incomplete command prefix to a voice-control client.
+        if text_only && !complete {
+            seq.clear();
         }
         let avg = sum_lp / (seq.len() + 1) as f32;
         Ok((seq, avg, no_speech))
@@ -298,7 +407,7 @@ impl Transcriber for Whisper {
             let mut prompt = vec![self.tok.sot];
             if self.tok.multilingual() {
                 if language.is_none() {
-                    language = Some(self.detect_language(&mut m, &xa)?);
+                    language = Some(self.detect_language(&mut m, &xa, &[])?.0);
                 }
                 let lang = language.as_deref().unwrap_or("en");
                 prompt.push(self.tok.language_token(lang).unwrap_or(self.tok.sot + 1));
@@ -373,6 +482,26 @@ mod tests {
             max_target_positions: 448,
             vocab_size: 51_865,
         }
+    }
+
+    #[test]
+    fn verified_loader_rejects_bad_cache_before_parsing() {
+        let root = tempfile::tempdir().unwrap();
+        let info = crate::models::find("whisper-base").unwrap();
+        let dir = crate::models::model_dir(root.path(), info);
+        std::fs::create_dir(&dir).unwrap();
+        let test = |id| {
+            let result = std::panic::catch_unwind(|| Whisper::load_verified(root.path(), id)).unwrap();
+            result.err().unwrap().to_string()
+        };
+        assert!(test("../whisper-base").contains("unknown speech model"));
+        assert!(test(info.id).contains("config.json"));
+        let file = info.files.iter().find(|f| f.name == "config.json").unwrap();
+        let path = dir.join(file.name);
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(test(info.id).contains("invalid file size"));
+        std::fs::write(&path, vec![0; file.size as usize]).unwrap();
+        assert!(test(info.id).contains("checksum mismatch"));
     }
 
     #[test]

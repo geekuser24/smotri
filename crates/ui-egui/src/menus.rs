@@ -141,6 +141,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("mode.import", "Import", [], None),
     uic!("mode.edit", "Edit", [], None),
     uic!("mode.export", "Export", ["File", "Export"], Some("Cmd+M")),
+    uic!("jarvis.preview", "Preview voice command", [], None),
+    uic!("jarvis.install", "Install Whisper base", [], None),
     uic!("jarvis.askShake", "Choose shake preset", [], None),
     uic!("jarvis.choose", "Answer Jarvis", [], None),
     uic!("jarvis.toggle", "Toggle voice control", ["Edit"], None),
@@ -237,11 +239,18 @@ pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &s
     if matches!(id, "jarvis.askShake" | "jarvis.choose") {
         return crate::jarvis::clarification_command(app, ctx, id, params);
     }
+    if id == "jarvis.preview" {
+        let phrase = params.get("text").and_then(Value::as_str).ok_or("Expected command text")?;
+        return crate::jarvis::preview_command(phrase).ok_or_else(|| "Unknown voice command".into());
+    }
+    if id == "jarvis.install" {
+        return app.jarvis.begin_install().map(|()| json!({"started":true}));
+    }
     if id == "jarvis.toggle" {
         if !app.session.prefs.jarvis.enabled {
             return Err(crate::i18n::t("Enable Jarvis in Settings → Jarvis").into());
         }
-        app.jarvis.toggle();
+        app.jarvis.toggle(&app.session.prefs.jarvis);
         app.status(app.jarvis.feedback.clone());
         return Ok(json!({"active": app.jarvis.active, "ready": app.jarvis.ready}));
     }

@@ -29,15 +29,28 @@ pub const PREFS_VERSION: u32 = 2;
 
 // ------------------------------------------------------------------ category values
 
+pub const VOICE_PROVIDERS: &[(&str, &str)] = &[
+    ("auto", "Automatic · ElevenLabs or local"),
+    ("eleven", "ElevenLabs · Scribe v2 Realtime"),
+    ("local", "Local · Whisper base"),
+    ("live", "OpenAI · GPT Live Transcribe"),
+    ("gpt", "OpenAI · GPT Transcribe"),
+    ("whisper", "OpenAI · Whisper 1"),
+];
+
 /// Availability of Jarvis; listening is always off at startup.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct JarvisPrefs {
     pub enabled: bool,
+    pub provider: String,
+    pub wake_name: String,
+    pub verify_chains: bool,
+    pub interpret: bool,
 }
 impl Default for JarvisPrefs {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, provider: "auto".into(), wake_name: String::new(), verify_chains: false, interpret: false }
     }
 }
 
@@ -1165,7 +1178,17 @@ static CATEGORIES: &[Category] = &[
         ],
     },
     // Native credentials are drawn by the UI and are never stored in Preferences.
-    Category { id: "jarvis", title: "Jarvis", rows: &[b("jarvis.enabled", "Enable Jarvis", true)] },
+    Category {
+        id: "jarvis",
+        title: "Jarvis",
+        rows: &[
+            b("jarvis.enabled", "Enable Jarvis", true),
+            f("jarvis.provider", "Speech recognition", Kind::Choice(VOICE_PROVIDERS), true),
+            f("jarvis.wakeName", "Wake name", Kind::Text, true),
+            b("jarvis.verifyChains", "Confirm command chains", true),
+            b("jarvis.interpret", "Use OpenAI for unrecognized requests", true),
+        ],
+    },
     Category { id: "verticalVideos", title: "Vertical Videos", rows: &[] },
     Category { id: "soundpad", title: "SoundPad", rows: &[b("soundpad.addToTimeline", "Add to timeline after import", true)] },
     Category {
@@ -1501,6 +1524,18 @@ pub fn field(key: &str) -> Option<Field> {
 
 /// Check a value for `key` against the schema (choices, colours). Ranges are clamped later.
 pub fn validate(key: &str, v: &Value) -> std::result::Result<(), String> {
+    if key == "jarvis.wakeName" {
+        let name = v.as_str().ok_or("Voice name must be text")?;
+        if name.len() > 128
+            || name.chars().count() > 32
+            || name.split_whitespace().count() > 4
+            || (!name.is_empty() && !name.chars().any(char::is_alphanumeric))
+            || name.chars().any(|c| !c.is_alphanumeric() && !matches!(c, ' ' | '-' | '\''))
+        {
+            return Err("Use a name of up to four words and 32 characters".into());
+        }
+        return Ok(());
+    }
     if key == "appearance.favoriteThemes" {
         let items = v.as_array().ok_or("favorite themes must be a list")?;
         let mut seen = Vec::new();
@@ -1566,7 +1601,7 @@ pub fn sanitize(v: &mut Value, defaults: &Value) {
         let Some(slot) = path.iter().try_fold(&mut *v, |v, k| v.get_mut(*k)) else { continue };
         let def = path.iter().try_fold(defaults, |v, k| v.get(*k)).cloned().unwrap_or(Value::Null);
         match f.kind {
-            Kind::Choice(_) | Kind::Color if validate(f.key, slot).is_err() => {
+            Kind::Choice(_) | Kind::Color | Kind::Text if validate(f.key, slot).is_err() => {
                 *slot = def;
             }
             Kind::Int { min, max, .. } => match slot.as_f64().filter(|x| x.is_finite()) {
