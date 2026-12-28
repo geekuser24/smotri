@@ -63,7 +63,25 @@ pub(super) const COMMANDS: &[(&str, &[&str])] = &[
     ("downloader.download", &["начни загрузку", "скачай видео по ссылке", "start download"]),
     ("downloader.cancel", &["отмени загрузку", "cancel download"]),
     ("downloader.import", &["импортируй скачанное", "import download"]),
-    ("voice.autoEdit", &["edit", "эдит", "сделай edit", "сделай эдит", "сделай монтаж под музыку", "make an edit", "make edit", "create beat edit"]),
+    (
+        "beatEdit.open",
+        &[
+            "edit",
+            "эдит",
+            "эдит под музыку",
+            "сделай edit",
+            "сделай эдит",
+            "открой эдит",
+            "смонтируй под бит",
+            "монтаж под музыку",
+            "сделай монтаж под музыку",
+            "make an edit",
+            "make edit",
+            "create beat edit",
+            "beat edit",
+            "edit to the beat",
+        ],
+    ),
     (
         "sequence.addEdit",
         &[

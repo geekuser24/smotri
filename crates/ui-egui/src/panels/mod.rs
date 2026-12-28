@@ -3,6 +3,7 @@
 
 pub mod audio_cleanup;
 pub mod audio_fx_editor;
+pub mod beat_edit;
 pub mod clip_dialogs;
 pub mod color_dialogs;
 pub mod dialogs;

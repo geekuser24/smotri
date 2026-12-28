@@ -546,6 +546,7 @@ pub fn inspect(app: &FilmcraftApp, ctx: &egui::Context) -> Value {
         "input": {"mode": if app.control_input_only { "controlOnly" } else { "interactive" },
             "nativeWindowFocused": app.native_window_focused, "effectiveWindowFocused": ctx.input(|input| input.focused)},
         "ui": app.ui,
+        "beatEdit": crate::panels::beat_edit::inspect(app),
         "inserts": app.inserts.inspect(),
         "soundpad": app.soundpad.inspect(),
         "downloader": app.downloader.inspect(),

@@ -314,6 +314,7 @@ pub struct FilmcraftApp {
     pub hooks: HostHooks,
     pub jarvis: jarvis::Jarvis,
     pub audio_cleanup: panels::audio_cleanup::State,
+    pub(crate) beat_edit: Option<panels::beat_edit::Draft>,
     pub inserts: inserts::Inserts,
     pub soundpad: soundpad::SoundPad,
     pub shorts: shorts::State,
@@ -590,6 +591,7 @@ impl FilmcraftApp {
             hooks: HostHooks::default(),
             jarvis: jarvis::Jarvis::default(),
             audio_cleanup: Default::default(),
+            beat_edit: None,
             inserts: inserts::Inserts::default(),
             soundpad: Default::default(),
             shorts: Default::default(),
@@ -1633,7 +1635,7 @@ impl FilmcraftApp {
                 }
             });
         }
-        if panels::frame_export::is_open(ctx) {
+        if self.beat_edit.is_some() || panels::frame_export::is_open(ctx) {
             return;
         }
         let workspaces = (dock::names(&self.workspaces), self.ui.workspace.clone());
@@ -2252,6 +2254,7 @@ impl eframe::App for FilmcraftApp {
         if !self.control_input_only
             && self.native_dialog.is_none()
             && self.ui.clip_dialog.is_none()
+            && self.beat_edit.is_none()
             && self.dialog.is_none()
             && let Some(path) = self.hooks.next_document.as_mut().and_then(|f| f())
         {

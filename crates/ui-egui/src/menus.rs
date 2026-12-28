@@ -22,6 +22,10 @@ macro_rules! uic {
 }
 
 pub const UI_COMMANDS: &[UiCommand] = &[
+    uic!("beatEdit.open", "EDIT", ["Clip"], None),
+    uic!("beatEdit.inspect", "Inspect beat edit", [], None),
+    uic!("beatEdit.cancel", "Cancel beat edit", [], None),
+    uic!("beatEdit.apply", "Create beat edit", [], None),
     uic!("graphs.open", "Graphs", [], None),
     uic!("graphs.set", "Edit Easing Curve", [], None),
     uic!("graphs.apply", "Apply Easing Curve", [], None),
@@ -223,6 +227,9 @@ pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &s
         return app.session.execute("voice.transcribe", json!({"scope":"timeline","showTranscript":true})).map_err(|e| e.to_string());
     }
 
+    if id.starts_with("beatEdit.") {
+        return crate::panels::beat_edit::command(app, id, params);
+    }
     if id.starts_with("graphs.") {
         return crate::panels::graphs::command(app, id, params);
     }
@@ -817,6 +824,7 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
             "edit.paste" | "edit.pasteInsert" if app.hooks.clipboard_media.is_some() && matches!(app.ui.focused, PanelKind::Timeline | PanelKind::Project) => {
                 it.enabled = true
             }
+            "beatEdit.open" => it.enabled = app.session.is_enabled("voice.autoEdit") && app.beat_edit.is_none(),
             "app.language.english" => it.checked = Some(app.ui.language == crate::i18n::Language::En),
             "app.language.japanese" => it.checked = Some(app.ui.language == crate::i18n::Language::Ja),
             "app.language.spanish" => it.checked = Some(app.ui.language == crate::i18n::Language::Es),

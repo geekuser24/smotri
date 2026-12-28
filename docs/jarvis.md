@@ -411,32 +411,57 @@ transitions; creation, placement and effects are one Undo operation.
 
 ## Rhythmic auto edit
 
-Select timeline video clips and music/audio clips, then say “Jarvis, edit”,
-“Jarvis, make an edit”, «Джарвис, сделай эдит» or «Джарвис, сделай монтаж под музыку».
-`voice.autoEdit {}` analyzes the selected music locally. The configured microphone
-recognizer handles the spoken request.
+Select timeline video clips and music. Right-click a selected clip and choose **EDIT**
+or use **Clip → EDIT**. “Jarvis, edit”, “Jarvis, make an edit”, «Джарвис, сделай эдит»
+and «Джарвис, смонтируй под бит» open the same dialog. The microphone uses the
+chosen speech recognizer. Music analysis and the edit stay on this computer.
 
-The selected audible audio is rendered to a stereo 48 kHz WAV in `Jarvis Edits`
-beside the saved project (or the application data folder). Spectral-flux attacks
-use a local threshold; the existing tempo/beat tracker provides a rhythm grid,
-with strong off-beat fills allowed. Weak/absent rhythmic content produces an error.
-The resulting dated `Jarvis Edit` sequence opens automatically. Its continuous
-music covers the selected audio range, and video alternates between source items.
-Short source clips are reused from varying offsets within their selected trims.
-When only one source item is available, repeated shots of that item are unavoidable.
+- Move across a thumbnail to scrub the selected source trim. Click a thumbnail to
+  choose the starting shot for the silent example. Hover over an effect or transition
+  to isolate it in that example. The example uses two shots to demonstrate the look.
+  The final beat times and shot sequence are calculated after OK.
+- Uncheck any linked camera audio you do not want in the mix. Audio timing and gaps
+  are preserved. The range runs from the first included start to the last included end.
+- Leave rhythm on **Auto** for adaptive spectral attacks with tempo guidance.
+  Alternatively, combine kicks (roughly 23–190 Hz), hi-hats (4–18 kHz) and
+  volume peaks. These are transient detectors. Other sounds with similar frequencies
+  can also trigger a cut. A higher threshold in dBFS accepts only louder hits.
+  The minimum interval applies to detected hits and is at least six frames.
+  When a take ends before the next hit the editor fills the gap with another shot.
+- All seven effects and three transitions start enabled. The edit varies the
+  chosen accents across hits. Slow motion and speed-up use the clip speed;
+  flashes, glow, Shaker, zoom and pan use editable effects. Dissolve, Whip and
+  Push are timeline transitions. The editor shortens or skips a transition if
+  the required extra frames fall outside the selected trims. Very short clips
+  may have to keep their original speed. Disable both groups for plain cuts.
+- **Randomize** picks a new visual palette and shot offsets without changing
+  the selected audio or rhythm. **Reset** restores all defaults. **Cancel** or
+  Escape discards the draft. **OK** starts a background job with one Undo step.
 
-Beat accents add separate Transform zoom, decaying camera shake, occasional
-brightness flashes and glow. Existing source framing/effects are copied; the
-original sequence stays intact. One Undo removes the generated project additions.
-The rendered WAV remains on disk. Cancellation is available through Jobs; changing
-the project, active sequence or selection during analysis prevents application.
+The edit opens as a separate dated sequence. The stereo 48 kHz WAV is kept in
+`Jarvis Edits` beside the saved project or in the application data directory.
+Undo keeps this file so Redo works. Changing the project, sequence or selection
+during analysis prevents application. Jobs supports cancellation.
 
-Initial limits: 2–180 seconds of selected audio, at most 100 video and 100 audio
-clips, forward clips without frame holds or animated time remapping, maximum 1200
-output shots. Gaps in the selected audio range are preserved. Selection is literal:
-linked source audio included in the selection participates in the mix, so deselect
-it if only the music should be heard. Cut timing follows attacks/tempo, not semantic
-understanding of the footage or lyrics. Complex effect dialogs remain editable by hand.
+The selected sound must cover 2–180 seconds. Use up to 100 video clips and
+100 audio clips, forward playback without frame holds or animated time remapping.
+Video trims must span at least six frames. The output is limited to 1200 shots.
+
+### EDIT automation
+
+`beatEdit.open {}` opens the desktop dialog, `beatEdit.inspect {}` returns the draft,
+`beatEdit.cancel {}` discards it and `beatEdit.apply {}` submits it. The main buttons
+are `beatEdit.ok`, `beatEdit.cancel`, `beatEdit.randomize` and `beatEdit.reset`.
+Checkboxes, sliders and thumbnails use `beatEdit.<option>`, `beatEdit.audio.<clipId>`
+and `beatEdit.clip.<clipId>` in the control channel.
+
+The direct engine command `voice.autoEdit {}` retains its immediate, default behavior.
+All fields are optional. Set `audioClips` to a nonempty subset of selected audio IDs.
+Use `kicks`, `hats` and `peaks` booleans (all false means Auto), `thresholdDb` from
+−60 to 0 (default −42) and `gapMs` from 100 to 2000 (default 330). The booleans
+`slow`, `fast`, `flash`, `glow`, `shake`, `zoom`, `pan`, `dissolve`, `whip` and
+`push` default to true. Set `intensity` from 10 to 150 (default 100) and
+`seed` to an unsigned 32-bit integer for repeatable variations.
 
 ## Manual cleanup of selected clips
 
@@ -579,10 +604,8 @@ one trigger key to the selected clip's Shaker at the playhead. «Включи х
 uses continuous Shaker on the target clip. Legacy EDT recognition is retained for
 older commands; the displayed preset name is EDIT.
 
-Timeline clip right-click → **Эдит / Beat Edit**, below the silence and duplicate
-commands, invokes the same `voice.autoEdit` command as Jarvis. Select video clips
-and music/audio first. It creates a separate beat-cut sequence, preserves originals,
-and can be undone in one step; missing selection inputs produce an actionable error.
+Timeline clip right-click → **EDIT** opens the [rhythmic edit dialog](#rhythmic-auto-edit)
+below the silence and duplicate-take commands.
 
 ## Automation and testing
 

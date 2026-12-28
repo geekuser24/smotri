@@ -392,7 +392,6 @@ fn extra_engine_button(id: &str) -> bool {
                 | "multicam.autoAdjustQuality"
                 | "multicam.transmitView"
                 | "multicam.selectionTopDown"
-                | "voice.autoEdit"
         )
 }
 

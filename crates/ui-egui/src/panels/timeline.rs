@@ -2077,7 +2077,7 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
         ("Ripple Delete", "edit.rippleDelete"),
     ],
     &[("Edit Original", "edit.editOriginal"), ("Replace With Clip From Source Monitor", "clip.replaceFromSource")],
-    &[("Remove Silence…", "audioCleanup.openSilence"), ("Remove Duplicate Takes…", "audioCleanup.openDuplicates"), ("Beat Edit", "voice.autoEdit")],
+    &[("Remove Silence…", "audioCleanup.openSilence"), ("Remove Duplicate Takes…", "audioCleanup.openDuplicates"), ("EDIT", "beatEdit.open")],
     &[
         ("Enable", "clip.enable"),
         ("Link", "clip.link"),
@@ -3020,7 +3020,10 @@ fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layout: &
                         "clip.link" if linked => tl!("Unlink"),
                         _ => crate::i18n::t(label),
                     };
-                    let r = ui.add_enabled(!sel.is_empty() && (cmd.starts_with("audioCleanup.open") || app.session.is_enabled(cmd)), egui::Button::new(label));
+                    let r = ui.add_enabled(
+                        !sel.is_empty() && (cmd.starts_with("audioCleanup.open") || cmd == "beatEdit.open" || app.session.is_enabled(cmd)),
+                        egui::Button::new(label),
+                    );
                     app.auto.add(&format!("timeline.clipMenu.{cmd}"), r.rect, label);
                     if r.clicked() {
                         let params = if cmd == "clip.createMulticam" { json!({"fromTimeline":true}) } else { json!({}) };

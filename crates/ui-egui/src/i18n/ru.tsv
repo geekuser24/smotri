@@ -4131,3 +4131,38 @@
 	Google Gemini	Google Gemini
 	xAI · Grok	xAI · Grok
 	dB	дБ
+	EDIT	EDIT
+	Camera shake	Тряска камеры
+	Cancel beat edit	Отменить EDIT
+	Choose 2–180 seconds of audio	Выберите от 2 секунд до 3 минут аудио
+	Disable all	Выключить все
+	Enable all	Включить все
+	Auto rhythm	Авто
+	Close the dialog before opening EDIT	Закройте текущее окно перед запуском EDIT
+	Create beat edit	Создать монтаж под музыку
+	Creates a new sequence. The original stays unchanged.	Монтаж откроется в новой секвенции. Исходная сохранится.
+	Cut on	Смена кадров
+	EDIT is already analyzing audio	EDIT уже анализирует звук
+	Edit to music	Монтаж под музыку
+	Effect preview	Пример монтажа
+	Hi-hats	Хай-хэты
+	Hover over a clip to scrub or an effect to preview it.	Проведите по клипу для просмотра. Наведите на эффект или переход, чтобы увидеть его в действии.
+	Inspect beat edit	Проверить настройки EDIT
+	Kicks	Кики
+	Loudness threshold	Порог громкости
+	Minimum time between cuts	Минимальный интервал между склейками
+	No sequence	Нет активной секвенции
+	Open EDIT first	Сначала откройте EDIT
+	Pan across	Пролёт
+	Preview unavailable	Предпросмотр недоступен
+	Punch zoom	Зум
+	Randomize	Случайный набор
+	Select audio for EDIT	Выберите звуковую дорожку для EDIT
+	Selected clips	Выбранные клипы
+	Selection changed. Reopen EDIT.	Выделение изменилось. Откройте EDIT заново.
+	Slow motion	Замедление
+	Speed up	Ускорение
+	Volume peaks	Пики громкости
+	Whip pan	Резкая панорама
+	ms	мс
+	BeatEdit	Монтаж под музыку

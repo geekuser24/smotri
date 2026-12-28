@@ -403,6 +403,7 @@ fn dialog_open(app: &FilmcraftApp) -> bool {
         || app.ui.link_media.is_some()
         || app.ui.create_proxies.is_some()
         || app.ui.project_manager.is_some()
+        || app.beat_edit.is_some()
         || app.ui.sync_dialog.is_some()
         || app.ui.workspace_dialog.is_some()
         || app.ui.guide_dialog.is_some()
@@ -436,7 +437,9 @@ fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Resu
         "jarvis.askShake" => dialogue::ask_shake(app, intent),
         "jarvis.choose" => dialogue::apply_choice(app, ctx, intent),
         "jarvis.cancel" => {
-            if app.ui.settings.is_some() {
+            if app.beat_edit.is_some() {
+                return crate::panels::beat_edit::command(app, "beatEdit.cancel", serde_json::json!({}));
+            } else if app.ui.settings.is_some() {
                 app.ui.settings = None;
                 app.jarvis.clear_key_draft();
                 app.dialog = None;
@@ -690,6 +693,26 @@ mod tests {
             self.0.pop_front()
         }
     }
+    #[test]
+    fn spoken_edit_opens_a_draft_and_protects_the_timeline_until_confirmation() {
+        let mut session = filmcraft_engine::Session::default();
+        session.execute("file.openDemoProject", serde_json::json!({})).unwrap();
+        let q = session.active_sequence().unwrap();
+        session.state.selection = vec![q.video_tracks[0].items[0].id, q.audio_tracks[1].items[0].id];
+        let before = session.project.clone();
+        let mut app = FilmcraftApp::new(session);
+        app.jarvis.active = true;
+        let ctx = egui::Context::default();
+        for (text, open) in [("Джарвис, эдит", true), ("Джарвис, удали", true), ("Джарвис, закрой диалог", false), ("Jarvis, edit", true)]
+        {
+            app.jarvis.host = Some(Box::new(FakeHost([Event::Transcript(text.into(), Instant::now())].into())));
+            tick(&mut app, &ctx);
+            assert_eq!(app.beat_edit.is_some(), open, "{text}");
+            assert!(app.session.voice_auto_edits.is_empty());
+            assert_eq!(*app.session.project, *before);
+        }
+    }
+
     #[test]
     fn spoken_delete_and_undo_restore_the_project() {
         let mut session = filmcraft_engine::Session::default();
