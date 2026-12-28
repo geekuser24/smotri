@@ -179,3 +179,95 @@ fn generate_without_a_transcriber() {
     let r = s.execute("transcript.generate", json!({})).unwrap();
     assert!(r["items"].as_array().unwrap().len() >= 2, "{r}");
 }
+
+#[test]
+fn malformed_requests_cannot_overwrite_or_delete_transcripts() {
+    let (mut s, item, _) = session();
+    s.execute("transcript.generate", json!({"item": item.0})).unwrap();
+    let old = s.project.clone();
+    for (cmd, params) in [
+        ("transcript.generate", json!({"items": [null]})),
+        ("transcript.generate", json!({"items":[],"item":item})),
+        ("transcript.delete", json!({"item":"mistyped"})),
+        ("transcript.delete", json!({"items":[item, false]})),
+        ("transcript.createCaptions", json!({"maxChars":u64::MAX,"lines":2})),
+        ("transcript.createCaptions", json!({"gapFrames":i64::MAX})),
+        ("transcript.removePauses", json!({"keepSeconds":-2})),
+        ("transcript.generate", json!({"item":item, "language": false})),
+    ] {
+        assert!(s.execute(cmd, params).is_err(), "{cmd}");
+        assert_eq!(s.project, old);
+    }
+    for word in [
+        json!({"text":"bad","start":-1,"end":10}),
+        json!({"text":"bad","start":10,"end":1}),
+        json!({"text":"bad","start":0,"end":10,"speaker":u32::MAX}),
+        json!({"text":"bad","start":0,"end":i64::MAX}),
+    ] {
+        assert!(s.execute("transcript.set", json!({"item":item,"transcript":{"words":[word]}})).is_err());
+        assert_eq!(s.project, old);
+    }
+    let invalid = Word::new("bad", Tick(-1), Tick(10));
+    s.transcriber = Some(Arc::new(FixedTranscriber { transcript: Transcript { words: vec![invalid], ..Default::default() }, id: "bad".into() }));
+    assert!(s.execute("transcript.generate", json!({"item":item})).is_err());
+    assert_eq!(s.project, old);
+}
+
+#[test]
+fn trimmed_subclip_reads_parent_transcript_at_sequence_time() {
+    let (mut s, item, _) = session();
+    s.execute("transcript.generate", json!({"item": item.0})).unwrap();
+    let seq = s.state.active_sequence.unwrap();
+    let media_in = s.project.transcripts[&item].words[3].start;
+    let tl_start = Tick::from_units(7, 1);
+    let pr = Arc::make_mut(&mut s.project);
+    let range = filmcraft_time::TimeRange::new(media_in, Tick::from_units(2, 1));
+    let subclip = pr.add_item("sub", filmcraft_project::Label::Iris, filmcraft_project::ItemKind::Subclip { parent: item, range, restrict_trims: true }, None);
+    let q = pr.sequence_mut(seq).unwrap();
+    q.audio_tracks.truncate(1);
+    q.audio_tracks[0].items.truncate(1);
+    let clip = &mut q.audio_tracks[0].items[0];
+    clip.item = subclip;
+    clip.start = tl_start;
+    clip.source_in = media_in;
+    clip.duration = Tick::from_units(1, 1);
+    clip.speed = 2.;
+    assert_eq!(words(&mut s), ["Second", "speaker", "here."]);
+    let words = crate::transcript::sequence_words(&s);
+    assert_eq!(words[0].start, tl_start);
+    assert_eq!(words[0].end, tl_start + Tick::from_units(200, 1000));
+    assert!(!s.project.transcripts.contains_key(&subclip));
+}
+
+#[test]
+fn host_uses_selected_provider_unless_a_local_model_is_explicit() {
+    struct Stub;
+    impl crate::SpeechHost for Stub {
+        fn recognizer(&self, provider: &str, model: &str) -> Arc<dyn filmcraft_speech::Transcriber> {
+            Arc::new(FixedTranscriber { transcript: Transcript::default(), id: format!("{provider}/{model}") })
+        }
+    }
+    let (mut s, _, _) = session();
+    s.transcriber = None;
+    s.speech_host = Some(Arc::new(Stub));
+    s.prefs.media_analysis.provider = "eleven".into();
+    s.prefs.media_analysis.whisper_model = "whisper-base".into();
+    assert!(s.is_enabled("transcript.generate"));
+    let report = s.execute("transcript.models", json!({})).unwrap();
+    assert_eq!(report["provider"], "eleven");
+    assert_eq!(report["canTranscribe"], true);
+    assert_eq!(crate::transcript::transcriber(&s, &json!({})).unwrap().id(), "eleven/whisper-base");
+    assert_eq!(crate::transcript::transcriber(&s, &json!({"model":"whisper-tiny"})).unwrap().id(), "local/whisper-tiny");
+    assert!(crate::transcript::transcriber(&s, &json!({"model":"unknown"})).is_err());
+    assert!(crate::transcript::transcriber(&s, &json!({"model":false})).is_err());
+    s.prefs.media_analysis.language_auto_detect = false;
+    s.prefs.media_analysis.default_language = "ru".into();
+    s.prefs.media_analysis.speaker_labeling = "off".into();
+    let opts = crate::transcript::options(&s, &json!({}), "voice.transcribe").unwrap();
+    assert_eq!(opts.language.as_deref(), Some("ru"));
+    assert!(!opts.diarize);
+    let opts = crate::transcript::options(&s, &json!({"language":"auto","diarize":true,"maxSpeakers":3}), "voice.transcribe").unwrap();
+    assert_eq!(opts.language, None);
+    assert!(opts.diarize);
+    assert_eq!(opts.max_speakers, 3);
+}

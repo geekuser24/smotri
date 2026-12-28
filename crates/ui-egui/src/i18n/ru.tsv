@@ -333,8 +333,8 @@
 	Toggle Proxies	Переключить прокси
 	Tools	Инструменты
 	Top	По верхнему краю
-	Transcribe Sequence…	Транскрибировать эпизод…
-	Transcribe…	Транскрибировать…
+	Transcribe Sequence…	Расшифровать эпизод…
+	Transcribe…	Расшифровать…
 	Transcript	Расшифровка
 	Transparent Video…	Прозрачное видео…
 	Trim Edit	Режим подрезки
@@ -386,7 +386,7 @@
 	API key not configured	API-ключ не настроен
 	Enter a new key to replace the saved key	Введите новый ключ, чтобы заменить сохранённый
 	Enter your ElevenLabs API key	Введите API-ключ ElevenLabs
-	Click OK to save the key. Cancel discards changes.	Нажмите ОК для сохранения ключа. Отмена отменяет изменения.
+	Click OK to save the key. Cancel discards changes.	Нажмите «ОК», чтобы сохранить ключ, или «Отмена», чтобы оставить прежний.
 	Use the Jarvis button in the header to turn voice control on or off.	Кнопка «Джарвис» вверху редактора включает и выключает голосовой режим.
 	Close the dialog before using editor voice commands	Закройте диалог перед выполнением голосовых команд редактора
 	Command executed	Команда выполнена
@@ -793,7 +793,7 @@
 	Audio Transitions	Аудиопереходы
 	Audio Usage	Использование аудио
 	Audio Waveforms	Звуковые волны
-	Audio analysis:	Аудио анализ:
+	Audio analysis:	Источник звука:
 	Audio effects	Аудиоэффекты
 	Audio on track {t}	Аудио на дорожке {t}
 	Audio only	Только аудио
@@ -2468,7 +2468,7 @@
 	Open Search	Открыть поиск
 	Open a sequence to export	Откройте эпизод для экспорта
 	Open a sequence to search its graphics	Откройте эпизод для поиска его графики.
-	Open a sequence to see its transcript	Откройте последовательность, чтобы просмотреть ее расшифровку.
+	Open a sequence to see its transcript	Откройте эпизод, чтобы увидеть расшифровку.
 	Open a sequence to work with captions	Открой эпизод для работы с субтитрами
 	Open in New Tab	Открыть в новой вкладке
 	Open in New Window	Открыть в новом окне
@@ -2727,7 +2727,7 @@
 	Rec. 709	Рек. 709
 	Recent	Недавние
 	Recent Directories	Последние каталоги
-	Recognize when different speakers are talking	Распознавайте, когда говорят разные говорящие
+	Recognize when different speakers are talking	Различать голоса говорящих
 	Record	Запись
 	Record (voice-over on the record-enabled track)	Запись (закадровый голос на дорожке с возможностью записи)
 	Recorded {n} multi-camera cut(s)	Записано склеек мультикамеры: {n}
@@ -3176,11 +3176,12 @@
 	Spanish	Испанский
 	Speaker	Спикер
 	Speaker Angle	Угол динамика
-	Speaker Labeling	Обозначение говорящих
+	Speaker Labeling	Метки говорящих
 	Special	Специальный
 	Special Effects	Спецэффекты
+	Speech	Речь
 	Speech model	Речевая модель
-	Speech-to-text turns the dialogue into editable text.	Речь в текст превращает диалог в редактируемый текст.
+	Speech-to-text turns the dialogue into editable text.	После расшифровки диалог можно редактировать как текст.
 	Speed	Скорость
 	Speed {n}%	Скорость {n}%
 	Speed:	Скорость:
@@ -3889,3 +3890,191 @@
 	Model installation interrupted	Установка модели прервана
 	Voice request too long. Use shorter phrases and reconnect.	Слишком длинная команда. Включи микрофон снова и скажи короче.
 	Voice Delete Clip	Удалить клип голосом
+
+	Transcription service	Сервис расшифровки
+	Local model	Локальная модель
+	ElevenLabs · Scribe v2	ElevenLabs · Scribe v2
+	Local · Whisper	Локально · Whisper
+	Whisper tiny	Whisper tiny
+	Whisper base	Whisper base
+	Whisper small	Whisper small
+	ElevenLabs API key	API-ключ ElevenLabs
+	OpenAI API key	API-ключ OpenAI
+	Install model	Скачать модель
+	Model installed	Модель установлена
+	Download in progress	Идёт загрузка
+	Unknown Whisper model	Неизвестная модель Whisper
+	Select a speech model in Settings → Media Analysis & Transcription	Выберите модель в разделе «Настройки → Анализ медиа и расшифровка»
+	Choose a local speech model	Выберите локальную модель распознавания речи
+	Choose a supported transcription service in Settings	Выберите доступный сервис расшифровки в настройках
+	Model is missing from the speech catalogue	Модели нет в каталоге распознавания речи
+	No application data folder for Whisper	Не найдена папка данных для Whisper
+	Speech models and API keys require the desktop app.	Модели распознавания и API-ключи доступны в настольном приложении.
+	Applies to transcripts, duplicate takes, speech protection and the audio step of Vertical Videos. Microphone recognition is configured separately in Jarvis.	Сервис используется для расшифровки, поиска дублей, защиты речи и анализа звука в разделе «Вертикальные видео». Распознавание речи с микрофона настраивается отдельно в разделе «Джарвис».
+	Audio is transcribed locally. No API key is needed.	Запись расшифровывается на этом компьютере без API-ключа.
+	Selected audio will be sent to this service. Charges may apply.	Выбранная запись будет отправлена этому сервису. Возможна плата за расшифровку.
+	The OpenAI key is shared with Jarvis and Vertical Videos. Click OK to save.	Ключ OpenAI общий с разделами «Джарвис» и «Вертикальные видео». Нажмите «ОК», чтобы сохранить ключ.
+	Only timestamped transcript text is sent to the model. Up to 12 suggestions per analysis; maximum 2 hours of audio. Choose the speech model in Media Analysis & Transcription.	Для отбора фрагментов модель получает только текст с таймкодами. За один анализ можно получить до 12 предложений для записи до 2 часов. Модель распознавания речи выбирается в разделе «Анализ медиа и расшифровка».
+	Checking audio	Проверка звука
+	Using cached transcription	Используется сохранённая расшифровка
+	Rendering timeline audio	Подготовка звука с таймлайна
+	Rendering selected audio	Подготовка звука выделенных клипов
+	Rendering sequence audio	Подготовка звука эпизода
+	Analysing audio	Анализ звука
+	Whisper: verifying local model	Проверка локальной модели Whisper
+	Transcribing	Распознавание речи
+	Identifying speakers	Определение говорящих
+	Labelling speakers	Расстановка меток говорящих
+	Comparing takes	Сравнение дублей
+	Finding silent intervals	Поиск пауз
+	Saving transcript and audio	Сохранение расшифровки и звука
+	Analysis complete; applying results	Анализ завершён. Применяем результаты
+	Transcription complete	Расшифровка готова
+	OpenAI: evaluating fragments	OpenAI подбирает фрагменты
+	Cancelled; project unchanged	Операция отменена. Проект не изменён
+	No audible speech. Check the selected audio and track mute settings.	Речь не слышна. Проверьте выделенные клипы и убедитесь, что звук на дорожках включён.
+	No words recognized. Check the language or choose another speech model.	Слова не распознаны. Проверьте язык или выберите другую модель.
+	Select audio up to two hours long	Выберите запись длительностью до двух часов
+	Invalid audio sample	Некорректный отсчёт аудиосигнала
+	Invalid audio samples; nothing changed	В записи обнаружены некорректные данные. Проект не изменён
+	No timed speech recognized; project unchanged	Не удалось распознать слова с таймкодами. Проект не изменён
+	No speech recognized; nothing changed	Речь не распознана. Проект не изменён
+	No speech	Речь не обнаружена
+	No transcript	Нет расшифровки
+	A Jarvis audio analysis is already running	Джарвис уже анализирует звук
+	Jarvis: transcription	Расшифровка Джарвиса
+	Jarvis: transcription and pause removal	Расшифровка и удаление пауз с Джарвисом
+	Transcribe with Jarvis	Расшифровать с Джарвисом
+	Remove Pauses with Jarvis	Удалить паузы с Джарвисом
+	Save transcript	Сохранить расшифровку
+	Select a clip to transcribe	Выберите клип для расшифровки
+	Select one clip or one linked video and audio pair	Выберите один клип или связанную пару аудио и видео
+	Select a clip with linked audio or enable and unmute its audio track	Выберите клип со связанным звуком или включите его звуковую дорожку
+	Select an audio track to transcribe	Выберите звуковую дорожку для расшифровки
+	Some audio is offline; restore the media before transcription	Часть аудиофайлов недоступна. Восстановите связь с файлами перед расшифровкой
+	The rendered audio is silent. Check the selected clips, mute and solo settings	В записи нет звука. Проверьте выделенные клипы, отключение звука и режим «Соло»
+	Select a clip or the full mix for pause removal	Для удаления пауз выберите клип или весь микс
+	Unlock all tracks before removing pauses, so audio and video stay synchronized	Разблокируйте все дорожки, чтобы при удалении пауз сохранить синхронность звука и видео
+	Pause removal currently requires forward audio clips	Для удаления пауз выберите аудиоклипы с прямым воспроизведением
+	Analysis requires audio between one sample and two hours	Для анализа нужна непустая запись длительностью до двух часов
+	No transcript output directory	Не найдена папка для сохранения расшифровки
+	Incomplete audio buffer for transcription	Не удалось прочитать весь звук для расшифровки
+	Incomplete or non-finite audio for pause detection	Для поиска пауз получены неполные или повреждённые аудиоданные
+	Non-finite audio samples	Некорректные значения аудиосигнала
+	Incomplete audio render	Звук обработан не полностью
+	Audio is too long	Запись слишком длинная
+	Invalid transcription timing or size; nothing changed	В расшифровке неверные таймкоды или превышен лимит текста. Проект не изменён
+	Invalid transcription response	Сервис вернул некорректную расшифровку
+	Unreadable or oversized speech response	Ответ сервиса распознавания повреждён или слишком велик
+	Missing or excessive word timestamps	Таймкоды слов отсутствуют или их слишком много
+	A word timestamp lies outside this recording	Таймкод слова выходит за пределы записи
+	Word timestamps are out of order	Нарушена последовательность таймкодов слов
+	The transcript has text without word timestamps	В расшифровке есть текст без таймкодов слов
+	Missing or oversized word	В расшифровке пропущено слово или превышена его допустимая длина
+	Invalid Scribe word type	Scribe вернул неизвестный тип слова
+	More speakers than the configured maximum	Число говорящих превышает заданный предел
+	Use an ISO language code or automatic detection	Укажите код языка ISO или выберите автоопределение
+	Cannot split recording safely	Не удалось разделить запись с сохранением границ фраз
+	Too many words. Select a shorter recording.	Слишком много слов. Выберите более короткую запись.
+	Audio cleanup	Очистка звука
+	Analyze selected audio	Проанализировать выделенный звук
+	Find duplicate takes	Найти дубли
+	Analyze silence	Найти паузы
+	Inspect audio cleanup	Показать результаты анализа звука
+	Apply audio cleanup	Применить очистку звука
+	Cancel audio cleanup	Отменить очистку звука
+	Preview silence or take	Прослушать паузу или дубль
+	Regroup duplicate takes	Пересчитать совпадения дублей
+	Configure speech recognition in Settings before analysis	Перед анализом настройте распознавание речи
+	Project, selection or analysis changed; analyze again	Проект, выделение или результаты изменились. Запустите анализ заново
+	Analysis is not complete	Анализ ещё не завершён
+	Analysis is already running	Анализ уже выполняется
+	Wait for the previous analysis to stop	Дождитесь остановки предыдущего анализа
+	Analyze first	Сначала запустите анализ
+	Analyze selected clips first	Сначала проанализируйте выделенные клипы
+	Analyze duplicate takes first	Сначала выполните поиск дублей
+	Select clips first	Сначала выделите клипы
+	Select an audio clip or its linked video	Выделите аудиоклип или связанный с ним видеоклип
+	Select enabled, forward-playing clips on unlocked tracks	Выберите включённые клипы с прямым воспроизведением на разблокированных дорожках
+	Unmute and enable the selected audio tracks before analysis	Перед анализом включите звук на выбранных дорожках
+	Unlock the selected tracks	Разблокируйте выбранные дорожки
+	Select up to two hours of audio	Выберите до двух часов звука
+	Selected clip missing	Выделенный клип не найден
+	Invalid selected clip timing	Неверные границы выделенного клипа
+	Invalid audio cleanup parameters	Неверные параметры очистки звука
+	Offline or invalid audio; nothing changed	Не удалось прочитать аудиофайлы. Проект не изменён
+	Not enough memory; analyze a shorter selection	Недостаточно памяти. Выберите более короткий фрагмент
+	Too many takes; analyze a shorter selection	Слишком много дублей. Выберите более короткий фрагмент
+	Too many words; analyze a shorter selection	Слишком много слов. Выберите более короткий фрагмент
+	Too many take comparisons; analyze a smaller selection	Слишком много дублей для сравнения. Уменьшите выделение
+	Too much transcript text; select shorter clips	Расшифровка слишком длинная. Выберите более короткие клипы
+	Take contains too many words; select shorter clips	В дубле слишком много слов. Выберите более короткие клипы
+	Take similarity changed; recalculate matches first	Порог совпадения изменён. Сначала пересчитайте совпадения
+	Takes have already been removed; analyze again before changing similarity	Дубли уже удалены. Для изменения порога запустите анализ заново
+	Choose a duplicate group and take, or apply the current silence analysis	Выберите группу и дубль или примените результаты поиска пауз
+	Choose a silence range or a duplicate take to preview	Выберите паузу или дубль для прослушивания
+	Choose a silence range to preview	Выберите паузу для прослушивания
+	Choose a take to keep	Выберите дубль, который нужно оставить
+	Group already resolved or missing	Группа уже обработана или отсутствует
+	Invalid group	Неверный номер группы
+	Invalid take	Неверный номер дубля
+	Take missing	Дубль не найден
+	Silence range missing	Пауза не найдена
+	Invalid silence range index	Неверный номер паузы
+	Too many excluded silence ranges	Исключено слишком много пауз
+	Duplicate silence range index in exclude	Одна и та же пауза исключена несколько раз
+	No valid cuts left to apply	Не осталось участков, которые можно удалить
+	A cut overlaps a transition; narrow the selection	Разрез попадает на переход. Сократите выделение
+	A cut overlaps an unselected clip; select it too or narrow the selection	Разрез затрагивает невыделенный клип. Выделите его или сократите выделение
+	Ripple would desynchronize linked clips; include their tracks in the selection	Сдвиг нарушит синхронность связанных клипов. Добавьте их дорожки в выделение
+	Not enough project IDs to split the selected clips	Для разрезания выбранных клипов не хватает идентификаторов проекта
+	No more job IDs available	Исчерпаны идентификаторы заданий
+	No job ids available	Исчерпаны идентификаторы заданий
+	Up to three matching transcripts are reused in memory during this session.	Редактор хранит в памяти до трёх расшифровок за сеанс и использует их повторно, если звук, модель и настройки совпадают.
+	Checking for missed speech	Поиск пропущенной речи
+	Recovering missed speech	Повторное распознавание пропущенных фраз
+	Invalid audio partition	Не удалось разделить запись на части
+	Invalid part boundary	Неверная граница фрагмента записи
+	Invalid upload length	Недопустимая длительность отправляемой записи
+	Invalid upload range	Неверные границы отправляемого фрагмента
+	elevenlabs-scribe-v2: add your API key in Settings → Media Analysis & Transcription	Укажите API-ключ ElevenLabs в разделе «Настройки → Анализ медиа и расшифровка»
+	elevenlabs-scribe-v2: check API key and transcription permissions	Проверьте API-ключ ElevenLabs и разрешение на расшифровку
+	elevenlabs-scribe-v2: check credits or rate limit	Проверьте баланс и лимит запросов в ElevenLabs
+	elevenlabs-scribe-v2: timed out	Время ожидания ответа ElevenLabs истекло
+	elevenlabs-scribe-v2: could not connect to transcription service	Не удалось подключиться к сервису расшифровки ElevenLabs
+	elevenlabs-scribe-v2: unexpected redirect	Сервис ElevenLabs перенаправил запрос на другой адрес. Отправка остановлена
+	openai-whisper-1: add your API key in Settings → Media Analysis & Transcription	Укажите API-ключ OpenAI в разделе «Настройки → Анализ медиа и расшифровка»
+	openai-whisper-1: check API key and transcription permissions	Проверьте API-ключ OpenAI и разрешение на расшифровку
+	openai-whisper-1: check credits or rate limit	Проверьте баланс и лимит запросов в OpenAI
+	openai-whisper-1: timed out	Время ожидания ответа OpenAI истекло
+	openai-whisper-1: could not connect to transcription service	Не удалось подключиться к сервису расшифровки OpenAI
+	openai-whisper-1: unexpected redirect	Сервис OpenAI перенаправил запрос на другой адрес. Отправка остановлена
+	no data directory for speech models	Не найдена папка для моделей распознавания речи
+	speech-to-text is not available in this build (built without local Whisper)	Эта версия редактора не поддерживает локальное распознавание речи через Whisper
+	model downloads are not available in this build (built without the `speech-download` feature)	Эта версия редактора не поддерживает загрузку моделей распознавания речи
+	stopped	Остановлено
+	No clips	Нет клипов
+	exclude must be an array of silence range indices	В параметре exclude укажите массив номеров пауз
+	A track is locked	Одна из дорожек заблокирована
+	Cannot create transcript audio clip	Не удалось создать аудиоклип с расшифровкой
+	Expected an audio track	Выберите звуковую дорожку
+	Expected transcription parameters	Укажите параметры расшифровки
+	Imported transcript audio is missing	Не найден импортированный аудиофайл расшифровки
+	Transcript track missing	Не найдена дорожка с расшифровкой
+	Use scope timeline or clip, with a target only for clip	Укажите timeline или clip в параметре scope. Параметр target доступен только для clip
+	Use target.track to select a clip	Для выбора клипа укажите target.track
+	mode must be all or voice	В параметре mode укажите all или voice
+	showTranscript is a boolean option for voice.transcribe	В команде voice.transcribe укажите true или false для showTranscript
+	no such speaker	Говорящий не найден
+	no transcript to delete	Нет расшифровки для удаления
+	none of the clips has audio to transcribe	В клипах нет звука для расшифровки
+	the sequence has no transcript (Transcribe first)	Сначала расшифруйте эпизод
+	there are no transcripts	Нет расшифровок
+	Invalid word range	Неверные границы слова
+	Invalid similarity threshold or too many takes	Неверный порог совпадения или слишком много дублей
+	Missing take	Дубль не найден
+	Missing take text	Нет текста дубля
+	Take text is too large	Слишком длинный текст дубля
+	Invalid review parameters	Неверные параметры проверки результатов
+	Invalid take start	Неверное время начала дубля
+	Invalid take end	Неверное время окончания дубля

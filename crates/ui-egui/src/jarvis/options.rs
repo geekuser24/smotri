@@ -7,11 +7,12 @@ pub(super) fn name(s: &str) -> &str {
     if s.is_empty() { i18n::t("Jarvis") } else { s }
 }
 impl Jarvis {
-    pub(crate) fn begin_install(&mut self) -> Result<(), String> {
+    pub(crate) fn begin_install(&mut self, model: &str) -> Result<(), String> {
         if self.installing.is_some() {
             return Err("Download in progress".into());
         }
-        self.host.as_mut().ok_or("Voice control requires the desktop app")?.install()?;
+        self.host.as_mut().ok_or("Voice control requires the desktop app")?.install(model)?;
+        self.install_model = model.to_owned();
         self.install_message.clear();
         self.installing = Some(0);
         Ok(())
@@ -27,7 +28,7 @@ pub(super) fn progress(app: &mut FilmcraftApp, ctx: &egui::Context) {
             Some(Ok(p)) if p < 100 => app.jarvis.installing = Some(p),
             Some(outcome) => {
                 app.jarvis.installing = None;
-                app.jarvis.install_message = outcome.map_or_else(|e| e, |_| tl!("Whisper base is installed").to_owned());
+                app.jarvis.install_message = outcome.map_or_else(|e| e, |_| format!("{} · {}", app.jarvis.install_model, tl!("Model installed")));
                 app.status(app.jarvis.install_message.clone());
                 break;
             }
@@ -79,29 +80,7 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         _ => tl!("Each spoken phrase is sent to OpenAI after a pause."),
     });
     if matches!(provider.as_str(), "local" | "auto") {
-        let installed = app.jarvis.host.as_ref().is_some_and(|h| h.local_installed());
-        ui.horizontal(|ui| {
-            if let Some(percent) = app.jarvis.installing {
-                ui.add(egui::ProgressBar::new(f32::from(percent) / 100.).show_percentage().desired_width(240.));
-            } else {
-                let label = if installed { tl!("Verify and repair") } else { tl!("Install Whisper base") };
-                let r = ui.button(label);
-                app.auto.add_response("jarvis.install", &r, label);
-                if r.clicked()
-                    && let Err(e) = menus::invoke(app, ui.ctx(), "jarvis.install", json!({}))
-                {
-                    app.jarvis.install_message = e
-                }
-                if installed {
-                    ui.label(tl!("Whisper base is installed"));
-                } else {
-                    ui.small("Whisper base · 293 MB");
-                }
-            }
-        });
-        if !app.jarvis.install_message.is_empty() && (!installed || app.jarvis.install_message != tl!("Whisper base is installed")) {
-            ui.small(&app.jarvis.install_message);
-        }
+        model_install(app, ui, "whisper-base", "jarvis.install");
     }
     if matches!(provider.as_str(), "eleven" | "auto") {
         shared_key_ui(app, ui);
@@ -120,13 +99,7 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         ui.small(tl!("Only unmatched addressed text goes to GPT for interpretation. Review and confirm before editing. API fees may apply."));
     }
     if interpret || matches!(provider.as_str(), "live" | "gpt" | "whisper") {
-        let configured = app.session.shorts_analyst.as_ref().is_some_and(|s| s.configured());
-        ui.label(format!("OpenAI · {}", if configured { tl!("API key configured") } else { tl!("API key not configured") }));
-        let r = ui.add_enabled(
-            !app.jarvis.active,
-            egui::TextEdit::singleline(&mut app.shorts.key).char_limit(512).password(true).hint_text("OpenAI API key").desired_width(420.),
-        );
-        app.auto.add_response("jarvis.openaiKey", &r, "OpenAI API key");
+        openai_field(app, ui, "jarvis.openaiKey");
         ui.small(tl!("Shared with Vertical Videos. OK saves the key. Cancel discards changes."));
     }
     ui.separator();
@@ -151,4 +124,79 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
     }
     ui.add_space(6.);
     ui.label(i18n::t("Menu commands also accept their English or Russian menu name. Dialogs still require manual input."));
+}
+
+fn openai_field(app: &mut FilmcraftApp, ui: &mut egui::Ui, widget: &str) {
+    let configured = app.session.shorts_analyst.as_ref().is_some_and(|s| s.configured());
+    ui.label(format!("OpenAI · {}", if configured { tl!("API key configured") } else { tl!("API key not configured") }));
+    let r = ui.add_enabled(
+        !app.jarvis.active,
+        egui::TextEdit::singleline(&mut app.shorts.key).char_limit(512).password(true).hint_text(tl!("OpenAI API key")).desired_width(420.),
+    );
+    app.auto.add_response(widget, &r, "OpenAI API key");
+
+    if app.jarvis.active {
+        ui.small(tl!("Turn Jarvis off before changing the API key"));
+    }
+}
+fn model_install(app: &mut FilmcraftApp, ui: &mut egui::Ui, id: &str, widget: &str) {
+    let installed = app.jarvis.host.as_ref().is_some_and(|h| h.local_installed(id));
+    ui.horizontal_wrapped(|ui| {
+        if let Some(percent) = app.jarvis.installing {
+            ui.label(&app.jarvis.install_model);
+            ui.add(egui::ProgressBar::new(f32::from(percent) / 100.).show_percentage().desired_width(220.));
+        } else {
+            let label = if installed {
+                tl!("Verify and repair")
+            } else if id == "whisper-base" {
+                tl!("Install Whisper base")
+            } else {
+                tl!("Install model")
+            };
+            let r = ui.button(label);
+            app.auto.add_response(widget, &r, label);
+            if r.clicked()
+                && let Err(e) = menus::invoke(app, ui.ctx(), widget, json!({"model":id}))
+            {
+                app.jarvis.install_message = e;
+                app.jarvis.install_model = id.to_owned();
+            }
+            if installed {
+                ui.label(if id == "whisper-base" { tl!("Whisper base is installed") } else { tl!("Model installed") });
+            } else if let Some(size) = filmcraft_engine::settings::speech_model_size(id) {
+                ui.small(format!("{} MB", size.div_ceil(1_000_000)));
+            }
+        }
+    });
+    if id == app.jarvis.install_model && !app.jarvis.install_message.is_empty() && (!installed || !app.jarvis.install_message.ends_with(tl!("Model installed")))
+    {
+        ui.small(&app.jarvis.install_message);
+    }
+}
+pub(crate) fn batch_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &Value) {
+    let provider = values["mediaAnalysis"]["provider"].as_str().unwrap_or("auto");
+    let model = values["mediaAnalysis"]["whisperModel"].as_str().unwrap_or("whisper-base");
+    if app.session.speech_host.is_none() {
+        ui.small(tl!("Speech models and API keys require the desktop app."));
+        return;
+    }
+    let has_key = app.jarvis.host.as_ref().is_some_and(|h| h.has_key()) || !app.jarvis.key.trim().is_empty();
+    let local = provider == "local" || (provider == "auto" && !has_key);
+    ui.small(tl!("Applies to transcripts, duplicate takes, speech protection and the audio step of Vertical Videos. Microphone recognition is configured separately in Jarvis."));
+    if local {
+        ui.small(tl!("Audio is transcribed locally. No API key is needed."));
+    } else {
+        let service = if provider == "whisper" { "OpenAI · Whisper 1" } else { "ElevenLabs · Scribe v2" };
+        ui.small(format!("{} · {}", service, tl!("Selected audio will be sent to this service. Charges may apply.")));
+    }
+    if provider == "whisper" {
+        openai_field(app, ui, "settings.mediaAnalysis.openaiKey");
+        ui.small(tl!("The OpenAI key is shared with Jarvis and Vertical Videos. Click OK to save."));
+    }
+    if matches!(provider, "auto" | "local") {
+        model_install(app, ui, model, "speech.install");
+    }
+    if matches!(provider, "auto" | "eleven") {
+        shared_key_ui(app, ui);
+    }
 }

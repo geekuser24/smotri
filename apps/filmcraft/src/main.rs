@@ -259,7 +259,7 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
                 Err(e) => log::error!("recovery failed: {e}"),
             }
         }
-        session.transcriber = Some(std::sync::Arc::new(scribe::Scribe));
+        session.speech_host = Some(std::sync::Arc::new(scribe::Host::default()));
         session.shorts_analyst = Some(std::sync::Arc::new(shorts::OpenAi));
         let mut app = FilmcraftApp::new(session);
         app.inserts.host = Some(Box::new(inserts::NativeInserts::new()));

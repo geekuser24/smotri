@@ -554,6 +554,16 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if resp.clicked() {
             actions.push(("transcript.generate".into(), json!({})));
         }
+        if app.session.speech_host.is_some() && rect.height() > 132. {
+            let name = crate::panels::settings::speech_label(app);
+            let area = Rect::from_center_size(c + vec2(0., 54.), vec2(rect.width().clamp(0., 330.), 22.));
+            let r = ui.interact(area, egui::Id::new("text.transcript.service"), Sense::click());
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, &name, Tokens::ui(12.), if r.hovered() { t.accent } else { t.text_dim });
+            app.auto.add_response("text.transcript.service", &r, &name);
+            if r.clicked() {
+                actions.push(("app.settings.mediaAnalysis".into(), json!({})));
+            }
+        }
         run(app, ui, actions);
         return;
     }
@@ -637,7 +647,7 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 }
 
 fn filmcraft_speech_available(app: &FilmcraftApp) -> bool {
-    app.session.transcriber.is_some() || filmcraft_engine::transcript::speech_available()
+    app.session.speech_host.is_some() || app.session.transcriber.is_some() || filmcraft_engine::transcript::speech_available()
 }
 
 fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: usize, actions: &mut Vec<(String, Value)>) {

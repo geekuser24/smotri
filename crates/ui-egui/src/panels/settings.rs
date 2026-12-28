@@ -726,6 +726,7 @@ fn mb(bytes: u64) -> String {
 fn custom(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, name: &str) {
     let t = app.tokens;
     match name {
+        "transcriptionService" => crate::jarvis::batch_settings(app, ui, &d.values),
         "audioPlugins" => {
             let ru = crate::i18n::t("Preferences") == "Настройки";
             ui.label(if ru { "Аудиоплагины VST / VST3 / Audio Units" } else { "VST / VST3 / Audio Units audio plugins" });
@@ -868,6 +869,10 @@ fn rows(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, list: &[Row]
         match r {
             Row::Field(f) if APPEARANCE_KEYS.contains(&f.key) => continue,
             Row::Field(f) if f.key == "plugins.audioFolders" => continue,
+            Row::Field(f) if f.key == "mediaAnalysis.whisperModel" && matches!(d.values["mediaAnalysis"]["provider"].as_str(), Some("whisper" | "eleven")) => {
+                continue;
+            }
+            Row::Field(f) if f.key == "mediaAnalysis.defaultLanguage" && d.values["mediaAnalysis"]["languageAutoDetect"] == true => continue,
             Row::Field(f) => draw_field(app, ui, d, f),
             Row::Group(title, inner) => group(ui, &t, title, |ui| rows(app, ui, d, inner)),
             Row::Note(text) => note(ui, &t, text),
@@ -972,10 +977,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 crate::links::open(app, ctx, &format!("{}/blob/main/docs/project-files.md#settings", crate::links::GITHUB));
             }
             let reset = button(app, ui, "settings.reset", tl!("Reset…"), false);
-            if reset && d.page == "jarvis" {
+            if reset && matches!(d.page.as_str(), "jarvis" | "mediaAnalysis" | "verticalVideos") {
                 app.jarvis.clear_key_draft();
                 app.shorts.key.clear();
-                d.values["jarvis"] = filmcraft_engine::autosave::Preferences::default().to_value()["jarvis"].clone();
+                d.values[&d.page] = filmcraft_engine::autosave::Preferences::default().to_value()[&d.page].clone();
             } else if reset && d.page == "inserts" {
                 app.inserts.clear_key_draft();
                 app.soundpad.key.clear();
@@ -1043,6 +1048,22 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
         app.shorts.key.clear();
     }
     !close
+}
+
+pub(crate) fn speech_label(app: &FilmcraftApp) -> String {
+    let p = &app.session.prefs.media_analysis;
+    let local = match p.whisper_model.as_str() {
+        "whisper-tiny" => "Whisper tiny",
+        "whisper-small" => "Whisper small",
+        _ => "Whisper base",
+    };
+    let name = match p.provider.as_str() {
+        "auto" if app.jarvis.host.as_ref().is_some_and(|h| h.has_key()) => "ElevenLabs · Scribe v2",
+        "eleven" => "ElevenLabs · Scribe v2",
+        "whisper" => "OpenAI · Whisper 1",
+        _ => local,
+    };
+    format!("{} · {}", name, if p.language_auto_detect { tl!("Auto") } else { p.default_language.as_str() })
 }
 
 #[cfg(test)]

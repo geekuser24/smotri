@@ -142,6 +142,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("mode.edit", "Edit", [], None),
     uic!("mode.export", "Export", ["File", "Export"], Some("Cmd+M")),
     uic!("jarvis.preview", "Preview voice command", [], None),
+    uic!("speech.install", "Install model", [], None),
     uic!("jarvis.install", "Install Whisper base", [], None),
     uic!("jarvis.askShake", "Choose shake preset", [], None),
     uic!("jarvis.choose", "Answer Jarvis", [], None),
@@ -217,11 +218,8 @@ pub fn invoke(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: Val
 /// Explicit engine commands have a project target even while a field has focus. Only
 /// user-facing menu/keyboard gestures should be redirected into text editing.
 pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
-    if id == "transcript.generate"
-        && params.as_object().is_some_and(|p| p.is_empty())
-        && app.session.transcriber.as_ref().is_some_and(|t| t.id() == "elevenlabs-scribe-v2")
-    {
-        return app.session.execute("voice.transcribe", json!({"scope":"timeline"})).map_err(|e| e.to_string());
+    if id == "transcript.generate" && params.as_object().is_some_and(|p| p.is_empty()) && app.session.speech_host.is_some() {
+        return app.session.execute("voice.transcribe", json!({"scope":"timeline","showTranscript":true})).map_err(|e| e.to_string());
     }
 
     if id.starts_with("graphs.") {
@@ -243,8 +241,9 @@ pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &s
         let phrase = params.get("text").and_then(Value::as_str).ok_or("Expected command text")?;
         return crate::jarvis::preview_command(phrase).ok_or_else(|| "Unknown voice command".into());
     }
-    if id == "jarvis.install" {
-        return app.jarvis.begin_install().map(|()| json!({"started":true}));
+    if matches!(id, "jarvis.install" | "speech.install") {
+        let model = if id == "jarvis.install" { "whisper-base" } else { params.get("model").and_then(Value::as_str).ok_or("Choose a local speech model")? };
+        return app.jarvis.begin_install(model).map(|()| json!({"started":true,"model":model}));
     }
     if id == "jarvis.toggle" {
         if !app.session.prefs.jarvis.enabled {
@@ -371,6 +370,12 @@ pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &s
     }
     if let Some(r) = crate::panels::voiceover::route(app, ctx, id, &params) {
         return r;
+    }
+    if id == "audioCleanup.apply" {
+        crate::panels::audio_cleanup::review_params(app, &mut params)?;
+    }
+    if id == "audioCleanup.preview" {
+        return crate::panels::audio_cleanup::preview_command(app, &params);
     }
     if matches!(id, "audioCleanup.openSilence" | "audioCleanup.openDuplicates") {
         return crate::panels::audio_cleanup::open(app, id == "audioCleanup.openDuplicates");

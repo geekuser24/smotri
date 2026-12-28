@@ -13,10 +13,10 @@ pub enum Event {
 }
 pub trait VoiceHost {
     fn select_provider(&mut self, _provider: &str, _wake_name: &str) {}
-    fn local_installed(&self) -> bool {
+    fn local_installed(&self, _id: &str) -> bool {
         false
     }
-    fn install(&mut self) -> Result<(), String> {
+    fn install(&mut self, _id: &str) -> Result<(), String> {
         Err("Local speech requires the desktop app".into())
     }
     fn installation(&mut self) -> Option<Result<u8, String>> {
@@ -47,6 +47,7 @@ pub struct Jarvis {
     config: filmcraft_engine::settings::JarvisPrefs,
     installing: Option<u8>,
     install_message: String,
+    install_model: String,
     unmatched: Option<String>,
     approval: Option<review::Approval>,
     thinking: Option<review::Context>,
@@ -107,6 +108,7 @@ impl Jarvis {
 
 mod dialogue;
 mod options;
+pub(crate) use options::batch_settings;
 mod review;
 /// Resolve a phrase without microphone, cloud access or changes to the timeline.
 pub fn preview_command(phrase: &str) -> Option<serde_json::Value> {

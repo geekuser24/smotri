@@ -435,6 +435,12 @@ pub enum Event {
     RevealInProject(ItemId),
 }
 
+/// Bind the user's batch recognition choice once per job. Credentials stay in the
+/// desktop host. Tests and other hosts may still inject a fixed transcriber.
+pub trait SpeechHost: Send + Sync {
+    fn recognizer(&self, provider: &str, local_model: &str) -> Arc<dyn filmcraft_speech::Transcriber>;
+}
+
 pub struct Session {
     pub project: Arc<Project>,
     pub history: History,
@@ -500,6 +506,7 @@ pub struct Session {
     /// Speech recogniser for `transcript.generate` (None = the Whisper model named by the command,
     /// feature `whisper`). Hosts and tests install one here.
     pub transcriber: Option<Arc<dyn filmcraft_speech::Transcriber>>,
+    pub speech_host: Option<Arc<dyn SpeechHost>>,
     /// The Events panel log: failed commands, job results, auto-save errors, messages.
     pub log: panels::EventLog,
     /// Media Browser navigation (directory, back / forward history, selected files).
@@ -557,6 +564,11 @@ impl Default for Session {
 }
 
 impl Session {
+    pub fn batch_transcriber(&self) -> Option<Arc<dyn filmcraft_speech::Transcriber>> {
+        let prefs = &self.prefs.media_analysis;
+        self.transcriber.clone().or_else(|| self.speech_host.as_ref().map(|host| host.recognizer(&prefs.provider, &prefs.whisper_model)))
+    }
+
     pub fn new(services: Arc<dyn Services>) -> Self {
         Self {
             project: Arc::new(Project::new("Untitled")),
@@ -603,6 +615,7 @@ impl Session {
             export_queue: Default::default(),
             stepped: Vec::new(),
             transcriber: None,
+            speech_host: None,
             log: Default::default(),
             browser: Default::default(),
             exec_depth: 0,

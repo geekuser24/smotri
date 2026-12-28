@@ -29,6 +29,9 @@ pub const PREFS_VERSION: u32 = 2;
 
 // ------------------------------------------------------------------ category values
 
+pub const TRANSCRIPTION_PROVIDERS: &[(&str, &str)] =
+    &[("auto", "Automatic · ElevenLabs or local"), ("eleven", "ElevenLabs · Scribe v2"), ("local", "Local · Whisper"), ("whisper", "OpenAI · Whisper 1")];
+
 pub const VOICE_PROVIDERS: &[(&str, &str)] = &[
     ("auto", "Automatic · ElevenLabs or local"),
     ("eleven", "ElevenLabs · Scribe v2 Realtime"),
@@ -695,6 +698,8 @@ impl Session {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MediaAnalysisPrefs {
+    /// Batch recognition is independent of the Jarvis microphone service.
+    pub provider: String,
     /// "Cache analysis results for re-use": `mediaCache` | `project`.
     pub cache_results: String,
     pub analyze_imported_media: bool,
@@ -714,12 +719,13 @@ pub struct MediaAnalysisPrefs {
 impl Default for MediaAnalysisPrefs {
     fn default() -> Self {
         Self {
+            provider: "auto".into(),
             cache_results: "mediaCache".into(),
             analyze_imported_media: true,
             auto_transcribe: false,
             auto_transcribe_scope: "sequenceClips".into(),
             speaker_labeling: "on".into(),
-            language_auto_detect: false,
+            language_auto_detect: true,
             default_language: "en".into(),
             whisper_model: filmcraft_speech::models::DEFAULT_MODEL.into(),
         }
@@ -1374,11 +1380,14 @@ static CATEGORIES: &[Category] = &[
         id: "mediaAnalysis",
         title: "Media Analysis & Transcription",
         rows: &[
-            f("mediaAnalysis.cacheResults", "Cache analysis results for re-use", Kind::Choice(ANALYSIS_CACHE), false),
-            Row::Note(
-                "Media analysis and transcriptions will be cached in the Media Cache folder. Reanalysis won't be required if the media is imported into another project on this computer.",
+            Row::Group(
+                "Speech recognition",
+                &[
+                    f("mediaAnalysis.provider", "Transcription service", Kind::Choice(TRANSCRIPTION_PROVIDERS), true),
+                    f("mediaAnalysis.whisperModel", "Local model", Kind::Choice(MODELS), true),
+                    Row::Custom("transcriptionService"),
+                ],
             ),
-            Row::Group("Media Analysis", &[b("mediaAnalysis.analyzeImportedMedia", "Analyze all imported media to search for visuals or audio", false)]),
             Row::Group(
                 "Transcription",
                 &[
@@ -1387,7 +1396,14 @@ static CATEGORIES: &[Category] = &[
                     f("mediaAnalysis.speakerLabeling", "Speaker Labeling", Kind::Choice(SPEAKERS), true),
                     b("mediaAnalysis.languageAutoDetect", "Enable language auto-detection", true),
                     f("mediaAnalysis.defaultLanguage", "Default language", Kind::Choice(LANGUAGES), true),
-                    f("mediaAnalysis.whisperModel", "Speech model", Kind::Choice(MODELS), true),
+                ],
+            ),
+            Row::Note("Up to three matching transcripts are reused in memory during this session."),
+            Row::Group(
+                "Media Analysis",
+                &[
+                    f("mediaAnalysis.cacheResults", "Cache analysis results for re-use", Kind::Choice(ANALYSIS_CACHE), false),
+                    b("mediaAnalysis.analyzeImportedMedia", "Analyze all imported media to search for visuals or audio", false),
                 ],
             ),
         ],
@@ -1604,6 +1620,9 @@ pub fn sanitize(v: &mut Value, defaults: &Value) {
             Kind::Choice(_) | Kind::Color | Kind::Text if validate(f.key, slot).is_err() => {
                 *slot = def;
             }
+            // A malformed flag in an older speech configuration must not reset
+            // the entire preferences file, including the selected provider.
+            Kind::Bool if f.key.starts_with("mediaAnalysis.") && !slot.is_boolean() => *slot = def,
             Kind::Int { min, max, .. } => match slot.as_f64().filter(|x| x.is_finite()) {
                 Some(x) => *slot = json!(x.round().clamp(min, max) as u64),
                 None => *slot = def,
@@ -1632,6 +1651,21 @@ pub fn sanitize(v: &mut Value, defaults: &Value) {
 /// Upgrade an older preferences file (`version` missing = v1) to [`PREFS_VERSION`].
 pub fn migrate(v: &mut Value) {
     let Some(m) = v.as_object_mut() else { return };
+    // Previous desktop Scribe always detected the language. Do not silently force
+    // old installations with the untouched English fallback to transcribe in English.
+    if let Some(media) = m.get_mut("mediaAnalysis").and_then(Value::as_object_mut)
+        && !media.contains_key("provider")
+    {
+        let language = media.get("defaultLanguage").and_then(Value::as_str);
+        if language == Some("en") && media.get("autoTranscribe").and_then(Value::as_bool) == Some(false) {
+            media.insert("languageAutoDetect".into(), json!(true));
+        } else if language.is_some_and(|id| id != "en" && LANGUAGES.iter().any(|(code, _)| *code == id)) {
+            // An older partial file with a chosen language inherited false.
+            // Keep that choice unless automatic detection was explicitly on.
+            media.entry("languageAutoDetect").or_insert(json!(false));
+        }
+        media.insert("provider".into(), json!(MediaAnalysisPrefs::default().provider));
+    }
     let ver = m.get("version").and_then(Value::as_u64).unwrap_or(1);
     if ver < 2 {
         // v1 kept the Trim Monitor's loop choice and pre/postroll; v2 adds every other category
@@ -1993,4 +2027,9 @@ pub fn commands() -> Vec<CommandSpec> {
         spec("labels.exportPreset", "Export Label Color Preset", r#"{"path":str}"#, export_label_preset, true),
         spec("labels.deletePreset", "Delete Label Color Preset", r#"{"name":str}"#, delete_label_preset, true),
     ]
+}
+
+/// Approximate download size shown before the user elects to install a model.
+pub fn speech_model_size(id: &str) -> Option<u64> {
+    filmcraft_speech::models::find(id).map(|m| m.size())
 }

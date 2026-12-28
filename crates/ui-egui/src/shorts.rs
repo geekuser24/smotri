@@ -49,7 +49,7 @@ pub fn tick(app: &mut FilmcraftApp) {
 pub fn settings(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     ui.heading(l("Вертикальные видео", "Vertical Videos"));
     ui.label("OpenAI · GPT-5.4 mini");
-    ui.small(l("В модель отправляется только расшифровка с таймкодами. До 12 предложений за анализ; максимум 2 часа аудио. Расшифровка ElevenLabs оплачивается отдельно.","Only timestamped transcript text is sent to the model. Up to 12 suggestions per analysis; maximum 2 hours of audio. ElevenLabs transcription is billed separately."));
+    ui.small(l("В модель отправляется только расшифровка с таймкодами. До 12 предложений за анализ; максимум 2 часа аудио. Модель распознавания выбирается в разделе «Анализ медиа и расшифровка».","Only timestamped transcript text is sent to the model. Up to 12 suggestions per analysis; maximum 2 hours of audio. Choose the speech model in Media Analysis & Transcription."));
     ui.label(if app.session.shorts_analyst.as_ref().is_some_and(|a| a.configured()) {
         l("Ключ OpenAI сохранён", "OpenAI key configured")
     } else {

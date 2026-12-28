@@ -57,10 +57,11 @@ impl VoiceHost for NativeVoice {
         self.key = key;
         Ok(())
     }
-    fn local_installed(&self) -> bool {
-        local::installed()
+    fn local_installed(&self, id: &str) -> bool {
+        local::installed(id)
     }
-    fn install(&mut self) -> Result<(), String> {
+    fn install(&mut self, id: &str) -> Result<(), String> {
+        let model = filmcraft_speech::models::find(id).ok_or("Unknown Whisper model")?.id;
         if self.install.is_some() {
             return Err("Download in progress".into());
         }
@@ -69,7 +70,7 @@ impl VoiceHost for NativeVoice {
             .name("Jarvis model installation".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    local::install(|n| {
+                    local::install(model, |n| {
                         let _ = tx.try_send(Ok(n));
                     })
                 }))
@@ -125,7 +126,7 @@ impl VoiceHost for NativeVoice {
         let key = match provider.as_str() {
             "eleven" if self.has_key() => self.key.clone(),
             "eleven" => return Err("Set the ElevenLabs API key in Settings → Jarvis".into()),
-            "local" if local::installed() => String::new(),
+            "local" if local::installed("whisper-base") => String::new(),
             "local" => return Err("Install Whisper base in Settings → Jarvis".into()),
             "live" | "gpt" | "whisper" => crate::credentials::load(true).ok_or("Set the OpenAI API key in Settings → Jarvis")?,
             _ => return Err("Unknown speech provider".into()),

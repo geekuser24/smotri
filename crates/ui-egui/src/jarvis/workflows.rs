@@ -219,8 +219,16 @@ pub(super) fn ordinal(s: &str) -> Option<i64> {
 pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     match id {
-        "jarvis.keepTake" => app.session.execute("audioCleanup.apply", p.clone()).map_err(|e| e.to_string()),
-        "jarvis.previewTake" => crate::panels::audio_cleanup::preview_command(app, p),
+        "jarvis.keepTake" | "jarvis.previewTake" => {
+            let mut params = p.clone();
+            crate::panels::audio_cleanup::review_params(app, &mut params)?;
+            if id == "jarvis.keepTake" {
+                app.stop();
+                app.session.execute("audioCleanup.apply", params).map_err(|e| e.to_string())
+            } else {
+                crate::panels::audio_cleanup::preview_command(app, &params)
+            }
+        }
         "jarvis.soundNext" | "jarvis.soundPrevious" => {
             let state = app.soundpad.inspect();
             let page = state["page"].as_u64().unwrap_or(1);

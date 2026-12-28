@@ -40,9 +40,12 @@ at about 28 seconds. In local and file-based modes, wait for the result before s
 again. A short buffer preserves follow-up speech. A backlog stops recognition. After a connection failure,
 check the selected service, key and quota, then click the header button to reconnect.
 
-The recognition setting controls the microphone. Batch clip/timeline transcription,
-speech-protected cleanup, duplicate detection, online searches and Vertical Videos
-can still use their own network services. Cloud requests can incur charges.
+**Settings → Jarvis** controls the microphone. Choose the [transcription service](transcripts.md#choosing-a-service)
+separately in **Settings → Media Analysis & Transcription**. That setting applies to project
+audio, including clip and timeline transcripts, speech protection, duplicate takes and the
+audio step of Vertical Videos. To keep both microphone and project audio on this computer,
+choose **Local** in both settings and install the required models. Online searches, optional
+GPT interpretation and Vertical Videos scoring can still contact external services.
 
 Stop listening before entering keys in **Settings → Jarvis**. Choose Automatic or
 ElevenLabs to see the ElevenLabs field. The OpenAI field appears for OpenAI
@@ -215,34 +218,45 @@ Use the current wake name before these Russian or English phrases.
 
 ### Batch transcription and pause removal
 
-«расшифруй клип» / “transcribe clip” renders the selected clip's linked audio; «расшифруй таймлайн» /
-“transcribe timeline” renders the sequence audio mix, including effects and routing, to mono 16 kHz.
-These commands and the voice pause-removal workflow send rendered project audio to ElevenLabs **scribe_v2** for word timestamps
-and automatic language detection, even when microphone recognition runs locally. They require
-an ElevenLabs key. The batch job reads project audio independently of microphone capture.
-Two hours is the maximum per analysis; cancellation is checked while rendering and after the HTTP
-request (a pending upload may take up to its ten-minute timeout to finish).
+Say «расшифруй клип» / “transcribe clip” for the selected clip or linked video/audio pair.
+Another overlapping use of the same source stays out of that render. Say «расшифруй таймлайн» /
+“transcribe timeline” for the full mix, including effects and routing. Each background job
+processes up to two hours of mono 16 kHz audio.
 
-A dated WAV and JSON are saved in `Transcripts` beside the project (application data for unsaved
-projects). JSON includes timeline-relative millisecond word times and the exact tick transcript.
-The WAV is imported into the project with its attached transcript and a dated audio-only sequence.
-Open that sequence and the Text → Transcript tab to read and navigate its words. The working
-sequence stays open after analysis. Original files are never modified.
-The archive records the timeline **at analysis time**, not a live transcript that follows later edits.
+**Automatic** sends project audio to ElevenLabs Scribe v2 when an ElevenLabs key is configured.
+Otherwise it uses the installed local Whisper model. You can explicitly select **Local · Whisper**
+(Tiny, Base or Small), **ElevenLabs · Scribe v2** or **OpenAI · Whisper 1**. The app uses the
+same provider keys as Jarvis. Cloud services may charge for audio and receive at most ten minutes
+per request. If OpenAI Whisper 1 leaves gaps where the signal suggests speech, the editor can
+send up to three short excerpts to OpenAI again, totalling at most 90 seconds of extra audio.
+Cancelling prevents project edits. A request already in flight can finish.
 
-«удали паузы учитывая все слои» / “remove pauses all layers” only removes sustained quiet gaps
-outside recognized speech; music or sound effects keep a gap. «удали паузы везде только голос» /
-“remove pauses everywhere voice only” ignores non-speech outside the speech boundary neighbourhood.
-Use «удали паузы в голосе в клипе» / “remove pauses in clip voice only” to restrict the time span to
-one selected clip. Speech timestamps are protected by 100 ms pre-roll and 160 ms release; waveform
-activity extends protected regions. Gaps shorter than 400 ms are kept; an additional 40 ms is retained
-at gap edges, cuts snap inward to frames. New audio edges receive independent 5 ms gain fades.
+The job saves a dated WAV and JSON in `Transcripts/` beside the project, or in the app data
+directory for an unsaved project. The JSON includes timeline-relative word times in milliseconds
+and a transcript in ticks relative to the WAV. The editor imports the WAV into a separate
+audio sequence. Keep the WAV with the project. Voice commands leave the working sequence
+active. Open the dated sequence in **Text → Transcript** to review it. Desktop transcription
+from the Text panel or the Transcribe Sequence dialog opens the result automatically.
 
-Pause removal ripples **all tracks within that time span**, keeping linked video and audio aligned;
-locked tracks cause refusal. It is one Undo step, including transcript import. Each job snapshots the
-project and refuses to apply if it changed during analysis; the dated archive remains available.
-This is conservative energy-based editing, not source separation or a guarantee that every quiet
-syllable was recognized. Listen to the result and use «отменить» / “undo” as needed.
+Voice pause removal applies the cuts immediately after successful analysis. To approve pauses
+individually, use [manual cleanup](#manual-cleanup-of-selected-clips).
+
+- «удали паузы учитывая все слои» / “remove pauses all layers” keeps gaps with audible music
+  or effects and removes sustained quiet outside recognized speech.
+- «удали паузы везде только голос» / “remove pauses everywhere voice only” can also cut music
+  and effects away from speech. It uses nearby waveform activity to protect word edges.
+- «удали паузы в голосе в клипе» / “remove pauses in clip voice only” restricts the analysis
+  to the selected clip's time span.
+
+The editor protects 100 ms before speech and 160 ms after it. It keeps gaps shorter than
+400 ms, leaves another 40 ms on both sides of each cut and snaps the cut inward to frames.
+Empty timeline gaps between audio clips stay intact. The calculation uses exact ticks even
+for recordings longer than 38 minutes. Each new audio join gets independent 5 ms fades.
+
+Voice pause removal ripples **all tracks within the analysed time span**. Unlock the tracks
+first. One Undo restores the edit and removes the imported transcript from the project.
+The editor discards stale results if the project revision or active sequence has changed.
+A completed WAV and JSON may remain on disk. Review quiet syllables by ear before continuing.
 
 ### Numeric edits, duration and order
 
@@ -339,48 +353,104 @@ understanding of the footage or lyrics. Complex effect dialogs remain editable b
 
 ## Manual cleanup of selected clips
 
-Timeline clip context menu → **Remove Silence…** / **Remove Duplicate Takes…**, in a
-separate group after Replace With Clip From Source Monitor. These tools do not require voice mode.
+Select clips on the timeline. Right-click and choose **Remove Silence…** or **Remove Duplicate
+Takes…**. You can also open the dockable panels from **Window → Silence Removal** or **Window →
+Duplicate Takes**. Both work with Jarvis switched off.
 
-Silence analysis is local by default. Configure the peak threshold (-80 to -10 dBFS), minimum
-removed duration and padding (at least 40 ms). Automatic threshold estimation uses the low/high
-10 ms peak distributions; it is a signal estimate, not an AI model. Optional Scribe v2 protection
-marks recognized words and extra margins as uncuttable. Analysis shows the measured levels and
-proposed cut count; OK applies all cuts as one undoable edit. Silence below a chosen threshold
-cannot reliably be distinguished from extremely quiet speech without reviewing/listening or
-using speech protection.
+Click **Analyze selected clips** to use the current selection. Include enabled, forward-playing
+clips on unlocked tracks with audible audio. The editor includes linked partners even with
+Linked Selection off and ignores unrelated solo switches. The span from the first to the last
+selected audio sample can be up to two hours. Analysis leaves the project unchanged.
 
-Duplicate review uses Scribe v2 and segments takes at pauses longer than 450 ms, rather than
-transcription punctuation. **Take similarity** is adjustable from 50 to 100% (default 80%).
-Case, punctuation and Russian е/ё differences are ignored. The percentage is
-`100 × (1 − word edit distance / longer word count)`; insertions, omissions and replacements
-count as edits, and word order matters. Every pair in a group must meet the threshold, and the
-panel displays the group's minimum match. At 100%, normalized words must match exactly.
-This is textual similarity, not semantic paraphrase detection: even similar phrases can have
-different meanings. Three normalized words are required; takes over 100 words are not grouped.
+### Review silence
 
-After analysis, **Recalculate matches** applies a changed percentage to the cached, safely bounded
-takes without another ElevenLabs request or any project edit. Choosing a take is disabled until
-results match the slider. Once a take has been deleted, changing the threshold requires a new
-analysis, so already accepted choices cannot accidentally be regrouped. Matching has a bounded
-work budget; an oversized comparison returns an actionable error and preserves existing results. Phrase bounds expand
-100–350 ms toward quiet audio windows, snap to frames, and may not swallow neighboring transcript
-words. Unsafe bounds are omitted. Each group lists its takes: Preview plays the corresponding
-current timeline interval while the editor remains available; Keep ripple-deletes the other
-takes immediately, advances to the next group, and creates one Undo step. Remaining review times
-are remapped after each choice. No take is automatically selected for deletion.
+1. Start with **Auto-detect threshold from audio (local)**, or set a threshold between
+   −80 and −10 dBFS. The defaults keep 120 ms of padding on each side and require at least
+   400 ms of removable silence after padding and frame alignment.
+2. Enable **Protect words using transcription** if you need to preserve quiet speech.
+   This uses the selected transcription service and protects an extra 150 ms before and
+   200 ms after recognized words. Without this option, silence analysis runs locally
+   and needs no API key or speech model.
+3. Run the analysis. Each row shows the start and duration of a proposed cut.
+   **Preview** plays it at normal speed with up to half a second of context on each side.
+   **Checked means remove.** Clear a checkbox to keep that pause. Use **Deselect all**
+   to start with nothing selected for deletion, then check only the pauses you want to cut.
+4. Check the count and total time under **Silences to remove**. **OK — ripple-delete silence**
+   applies the checked cuts in one undoable edit.
 
-Selected clips always include linked partners, even with Linked Selection off. Only affected tracks
-ripple; unrelated tracks/captions are untouched. Cuts overlapping unselected clips on affected tracks
-are rejected. 5 ms gain envelopes soften audio joins without replacing existing volume automation.
-Analysis is tied to an exact project/sequence snapshot; outside edits or Undo invalidate the review.
-Reset Analysis cancels pending analysis but preserves already accepted edits (Undo remains available).
+The detector measures the loudest channel in each 10 ms window. Opposite-polarity stereo
+channels cannot cancel each other in that measurement. The automatic threshold uses the
+10th and 95th percentiles within selected audio. Empty spaces between clips do not affect
+the estimate or consume padding. A span with no audible or recognized event is skipped.
+Very quiet speech can still fall below the threshold, so listen before applying.
 
-Commands: `audioCleanup.analyze` (`similarityPercent`: 50–100), `.regroup` (`similarityPercent`), `.inspect`, `.apply`, `.preview`, `.cancel`;
-UI commands: `audioCleanup.openSilence`, `audioCleanup.openDuplicates`. Both open ordinary dockable panels (Window → Silence Removal / Duplicate Takes), not modal dialogs. Analysis uses the selection when Analyze is pressed. Timeline editing remains available; project edits invalidate old results.
-Engine regression tests cover waveform margins/quiet speech, duplicate grouping, local
-analysis without a transcriber, linked A/V, untouched unrelated tracks, remapped review times,
-Undo and invalid inputs. Live API and UI validation is recorded separately in local QA logs.
+### Review duplicate takes
+
+The app transcribes the selected audio and splits takes at pauses longer than 450 ms.
+A candidate needs 3–100 words and quiet frame-aligned edges 100–350 ms outside the spoken
+phrase. The editor checks the waveform at the actual cut positions, stays inside the selected
+audio span and protects neighbouring words. A phrase spanning multiple speaker labels is
+skipped. With speaker labelling enabled, takes with different labels are kept in separate groups.
+
+**Take similarity** ranges from 50 to 100% and defaults to 80%. Case, punctuation and Russian
+е/ё differences are ignored. Word order matters. Each insertion, deletion or substitution
+counts as one edit. The score is `100 × (1 − word edit distance / longer word count)`.
+Every pair must meet the threshold. The panel shows the lowest score within each group.
+
+The matcher skips overlapping takes and phrases that repeat only one word. It also checks
+tokens containing digits and a list of Russian and English words such as “not”, “before”,
+«не» and «после». For example, “we need 15 minutes” and “we need 50 minutes” stay separate.
+Recognition and speaker labels are estimates. Similar wording can still have different meanings.
+
+Use **Recalculate matches** after changing the percentage to regroup the same candidates
+without retranscribing or editing the project. After a deletion, run a new analysis to change
+the threshold. If there are too many comparisons, analyse a smaller selection.
+
+**Preview** plays a take on the current timeline. **Keep this take** immediately ripple-deletes
+the other takes in that group and advances to the next group. Each decision creates one Undo
+step. The editor remaps the remaining preview times after each choice.
+
+### What changes on the timeline
+
+Only affected tracks ripple. Other tracks and captions stay in place. The editor rejects cuts
+that overlap a transition or an unselected clip on an affected track, or that would move later
+linked clips out of sync. Independent 5 ms fades soften audio joins and preserve existing
+volume automation.
+
+A review belongs to its job, selection, sequence and project revision. After an outside edit,
+Undo or Redo, run the analysis again. **Reset analysis** cancels a pending job or clears the
+current review. It preserves edits you already accepted.
+
+### Review with Jarvis
+
+Use your wake name before each phrase. For silence, say «проанализируй тишину» /
+“analyze silence” to start a local analysis with an automatic threshold. Review the
+checkboxes in the panel. «Примени удаление тишины» / “apply silence removal” removes
+only the checked pauses in that review.
+
+For duplicates, say «проанализируй дубли» / “analyze duplicate takes”. Number groups
+and takes from **one** when speaking. «Прослушай дубль 2 в группе 1» / “preview take 2
+in group 1” plays the second take in the first group. «Оставь дубль 2 в группе 1» /
+“keep take 2 in group 1” removes the other takes in that group.
+
+### Cleanup commands
+
+`audioCleanup.openSilence` and `audioCleanup.openDuplicates` open the desktop panels.
+For engine automation, start with `audioCleanup.analyze` and poll `audioCleanup.inspect`
+until `finished` is true. Check `valid` and `error` before using the analysis. Pass the returned
+`job` ID with subsequent commands to guard against a replaced review. The examples below use
+job 7 for silence and job 8 for duplicates. All indices start at zero.
+
+| Example | Effect |
+|---|---|
+| `audioCleanup.analyze {"minimumMs":400,"paddingMs":120,"protectSpeech":true}` | Find silence with speech protection. |
+| `audioCleanup.preview {"job":7,"range":0}` | Return the first proposed silence interval in timeline ticks. The desktop preview adds listening context. |
+| `audioCleanup.apply {"job":7,"exclude":[0,2]}` | Keep the first and third pauses and remove the rest. Omitting `exclude` applies all proposed cuts. |
+| `audioCleanup.analyze {"duplicates":true,"similarityPercent":80}` | Find duplicate takes. |
+| `audioCleanup.regroup {"job":8,"similarityPercent":90}` | Recalculate the groups from the cached phrases. |
+| `audioCleanup.preview {"job":8,"group":0,"take":1}` | Return the current timeline bounds of the second take in the first group. |
+| `audioCleanup.apply {"job":8,"group":0,"keep":1,"similarityPercent":90}` | Keep the second take and remove the others in the group. |
+| `audioCleanup.cancel {}` | Reset the current review. |
 
 ## SoundPad and docked workflow commands
 
@@ -426,7 +496,11 @@ and can be undone in one step; missing selection inputs produce an actionable er
 
 - `jarvis.toggle {}` switches listening on or off. `app.settings.jarvis {}`
   opens preferences. `jarvis.settings` is an alias.
-- `jarvis.install {}` starts the local model download or verification.
+- `jarvis.install {}` installs or verifies Whisper base for microphone recognition.
+- `app.settings.mediaAnalysis {}` opens project audio preferences. Use
+  `speech.install {"model":"whisper-small"}` to install or verify a local batch model.
+  The service and local model keys are `mediaAnalysis.provider` and `mediaAnalysis.whisperModel`.
+  See [transcription commands](transcripts.md#commands) for clip and timeline options.
 - `jarvis.preview {"text":"delete clip 2 v1 then move clip 3 in its place"}`
   takes a phrase **without** the wake name and returns the local command ID and
   parameters. It does not execute the command, open a microphone or request GPT.

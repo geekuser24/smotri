@@ -13,9 +13,12 @@ pub fn align(m: &mut Model, xa: &Tensor, prompt: &[u32], text: &[u32], eot: u32,
     m.decoder.reset();
     let (_, qk) = m.decoder.forward(&tokens, xa, false, Some(heads))?;
     m.decoder.reset();
-    let Some(qk) = qk else { return Ok(vec![(0, 0); text.len()]) };
+    let Some(qk) = qk else { candle_core::bail!("missing word alignment heads") };
     let (h, t, f_all) = qk.dims3()?;
-    let f = (seg_frames / 2).clamp(1, f_all);
+    if prompt.is_empty() || h == 0 || f_all == 0 || t != tokens.len() {
+        candle_core::bail!("invalid word alignment dimensions")
+    }
+    let f = seg_frames.div_ceil(2).clamp(1, f_all);
     let qk = qk.narrow(2, 0, f)?.contiguous()?;
     let w = candle_nn::ops::softmax_last_dim(&qk)?;
     let w: Vec<Vec<Vec<f32>>> = w.to_vec3()?;
@@ -101,9 +104,9 @@ pub fn dtw(cost: &[f32], n: usize, m: usize) -> Vec<(usize, usize)> {
             let c0 = acc[idx(i - 1, j - 1)];
             let c1 = acc[idx(i - 1, j)];
             let c2 = acc[idx(i, j - 1)];
-            let (c, t) = if c0 < c1 && c0 < c2 {
+            let (c, t) = if c0 <= c1 && c0 <= c2 {
                 (c0, 0)
-            } else if c1 < c0 && c1 < c2 {
+            } else if c1 <= c2 {
                 (c1, 1)
             } else {
                 (c2, 2)
@@ -145,6 +148,11 @@ mod tests {
     fn median_filter_removes_spikes() {
         assert_eq!(median_filter(&[0.0, 0.0, 9.0, 0.0, 0.0], 3), vec![0.0, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(median_filter(&[1.0, 2.0, 3.0], 1), vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn dtw_tied_minima_never_force_a_more_expensive_step() {
+        assert_eq!(dtw(&[0.0, 0.0, 9.0, 0.0], 2, 2), [(0, 0), (1, 1)]);
     }
 
     #[test]

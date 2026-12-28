@@ -341,7 +341,12 @@ fn defaults(app: &mut FilmcraftApp, cmd: &str, id: &str) -> Result<(Value, Value
         }
         "sequence.transcribe" => {
             let tracks: Vec<String> = s.active_sequence().map(|q| (1..=q.audio_tracks.len()).map(|i| format!("A{i}")).collect()).unwrap_or_default();
-            (json!({"language": "auto", "track": "mix", "diarize": true}), json!({"tracks": tracks}))
+            let ma = &s.prefs.media_analysis;
+            let lang = if ma.language_auto_detect { "auto" } else { &ma.default_language };
+            (
+                json!({"language": lang, "track": "mix", "diarize": ma.speaker_labeling!="off"}),
+                json!({"tracks": tracks,"provider":s.batch_transcriber().map(|t|t.id())}),
+            )
         }
         "file.saveAsTemplate" => (json!({"name": s.project.name}), Value::Null),
         "markers.addFlashCue" => (json!({"name": "", "comment": ""}), Value::Null),
@@ -748,7 +753,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 );
             }
             "sequence.transcribe" => {
-                let langs = pairs(&["auto", "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "nl", "ru"]);
+                if let Some(provider) = d.info["provider"].as_str() {
+                    ui.small(provider);
+                }
+                let langs = pairs(&["auto", "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "nl", "ru", "hi"]);
                 combo(ui, &mut elems, "transcribe.language", tl!("Language:"), &mut p["language"], &langs);
                 let mut tracks: Vec<(String, String)> = vec![("mix".into(), tl!("Mix").into())];
                 tracks.extend(
@@ -908,8 +916,10 @@ fn run(app: &mut FilmcraftApp, d: &ClipDialogDraft) -> Result<Option<String>, St
             if cmd == "markers.addFlashCue" && q["name"].as_str().is_some_and(str::is_empty) {
                 q.as_object_mut().map(|m| m.remove("name"));
             }
-            if cmd == "sequence.transcribe" && q["language"] == "auto" {
-                q.as_object_mut().map(|m| m.remove("language"));
+            if cmd == "sequence.transcribe" && s.speech_host.is_some() {
+                q["showTranscript"] = json!(true);
+                s.execute("voice.transcribe", q).map_err(|e| e.to_string())?;
+                return Ok(None);
             }
             s.execute(cmd, q).map_err(|e| e.to_string())?;
             Ok(None)

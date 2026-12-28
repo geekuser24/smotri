@@ -14,23 +14,24 @@ fn cache() -> Result<std::path::PathBuf, String> {
 }
 
 /// Fast UI hint only. The worker verifies every byte before inference.
-pub(super) fn installed() -> bool {
+pub(super) fn installed(id: &str) -> bool {
     #[cfg(not(feature = "whisper"))]
     {
+        let _ = id;
         false
     }
 
     #[cfg(feature = "whisper")]
     {
-        let (Ok(root), Some(model)) = (cache(), models::find(MODEL)) else { return false };
+        let (Ok(root), Some(model)) = (cache(), models::find(id)) else { return false };
         let dir = models::model_dir(&root, model);
         model.files.iter().all(|f| dir.join(f.name).metadata().is_ok_and(|meta| meta.is_file() && meta.len() == f.size))
     }
 }
 
 #[cfg(feature = "whisper")]
-pub(super) fn install(progress: impl Fn(u8)) -> Result<(), String> {
-    let model = models::find(MODEL).ok_or("Whisper base is missing from the speech catalogue")?;
+pub(super) fn install(id: &str, progress: impl Fn(u8)) -> Result<(), String> {
+    let model = models::find(id).ok_or("Model is missing from the speech catalogue")?;
     let mut percent = 0;
     progress(percent);
     models::download(&cache()?, model, &mut |done, total, _| {
@@ -42,13 +43,13 @@ pub(super) fn install(progress: impl Fn(u8)) -> Result<(), String> {
         }
         true
     })
-    .map_err(|e| format!("Could not install Whisper base: {e}"))?;
+    .map_err(|e| format!("Could not install {id}: {e}"))?;
     progress(100);
     Ok(())
 }
 
 #[cfg(not(feature = "whisper"))]
-pub(super) fn install(_: impl Fn(u8)) -> Result<(), String> {
+pub(super) fn install(_: &str, _: impl Fn(u8)) -> Result<(), String> {
     Err(UNAVAILABLE.into())
 }
 
@@ -94,9 +95,9 @@ fn utterance(pcm: &[i16]) -> Result<Vec<f32>, String> {
 #[cfg(all(test, not(feature = "whisper")))]
 #[test]
 fn unavailable_build_cannot_install_or_start() {
-    assert!(!installed());
+    assert!(!installed("whisper-base"));
     let started = std::cell::Cell::new(false);
-    assert_eq!(install(|_| started.set(true)), Err(UNAVAILABLE.to_string()));
+    assert_eq!(install("whisper-base", |_| started.set(true)), Err(UNAVAILABLE.to_string()));
     assert!(!started.get());
     assert!(Recognizer::load().is_err());
 }

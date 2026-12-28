@@ -521,6 +521,92 @@ fn graphics_text_uses_the_text_settings() {
 }
 
 #[test]
+fn media_analysis_schema_exposes_only_supported_batch_choices() {
+    let mut s = Session::default();
+    assert_eq!(s.prefs.media_analysis.provider, "auto");
+    assert!(s.prefs.media_analysis.language_auto_detect);
+    let schema = s.execute("prefs.schema", json!({"category":"mediaAnalysis"})).unwrap();
+    let fields = schema["categories"][0]["fields"].as_array().unwrap();
+    let mut keys = fields.iter().map(|f| f["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    // Both disabled fields come after every working transcription setting.
+    let disabled = fields.iter().filter(|f| f["wired"] == false).map(|f| f["key"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(disabled, ["mediaAnalysis.cacheResults", "mediaAnalysis.analyzeImportedMedia"]);
+    assert!(keys.ends_with(&["mediaAnalysis.cacheResults".to_owned(), "mediaAnalysis.analyzeImportedMedia".to_owned()]));
+    keys.sort();
+    let mut saved = s.prefs.keys().into_iter().filter(|k| k.starts_with("mediaAnalysis.")).collect::<Vec<_>>();
+    saved.sort();
+    assert_eq!(keys, saved);
+    let provider = fields.iter().find(|f| f["key"] == "mediaAnalysis.provider").unwrap();
+    let choices = provider["kind"]["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(choices, ["auto", "eleven", "local", "whisper"]);
+    assert_eq!(provider["value"], "auto");
+    assert_eq!(provider["wired"], true);
+    set(&mut s, "jarvis.provider", json!("live"));
+    for service in choices {
+        set(&mut s, "mediaAnalysis.provider", json!(service));
+        assert_eq!(Preferences::from_value(s.prefs.to_value()).media_analysis.provider, service);
+        assert_eq!(s.prefs.jarvis.provider, "live");
+    }
+    let before = s.prefs.clone();
+    for value in [json!("gpt"), json!("live"), json!("elevenlabs"), json!("LOCAL"), json!(""), json!(null), json!(-1), json!([]), json!({})] {
+        assert!(s.execute("prefs.set", json!({"key":"mediaAnalysis.provider","value":value})).is_err());
+    }
+    assert!(s.execute("prefs.set", json!({"key":"mediaAnalysis.service","value":"local"})).is_err());
+    assert_eq!(s.prefs, before);
+    let Kind::Choice(models) = settings::field("mediaAnalysis.whisperModel").unwrap().kind else { panic!("expected a local model picker") };
+    for (model, _) in models {
+        assert!(settings::speech_model_size(model).is_some_and(|size| size > 0));
+    }
+    assert_eq!(settings::speech_model_size("unknown"), None);
+}
+
+#[test]
+fn media_analysis_migration_preserves_manual_languages_and_new_provider_choices() {
+    for (media, provider, language, detect) in [
+        (json!({}), "auto", "en", true),
+        (json!({"defaultLanguage":"en","autoTranscribe":false,"languageAutoDetect":false}), "auto", "en", true),
+        (json!({"defaultLanguage":"en","autoTranscribe":true,"languageAutoDetect":false}), "auto", "en", false),
+        (json!({"defaultLanguage":"ru","autoTranscribe":false,"languageAutoDetect":false}), "auto", "ru", false),
+        (json!({"defaultLanguage":"ru"}), "auto", "ru", false),
+        (json!({"defaultLanguage":"ru","languageAutoDetect":true}), "auto", "ru", true),
+        (json!({"provider":"local","defaultLanguage":"en","autoTranscribe":false,"languageAutoDetect":false}), "local", "en", false),
+        (json!({"provider":"whisper","defaultLanguage":"ru","languageAutoDetect":"no"}), "whisper", "ru", true),
+        (json!({"provider":"unsupported","defaultLanguage":"xx","futureField":true}), "auto", "en", true),
+    ] {
+        let prefs = Preferences::from_value(json!({"version":2,"mediaAnalysis":media,"general":{"showToolTips":false}}));
+        let ma = &prefs.media_analysis;
+        assert_eq!((ma.provider.as_str(), ma.default_language.as_str(), ma.language_auto_detect), (provider, language, detect), "{media}");
+        assert!(!prefs.general.show_tool_tips);
+        assert!(prefs.get("mediaAnalysis.futureField").is_none());
+        assert_eq!(Preferences::from_value(prefs.to_value()), prefs);
+    }
+}
+
+#[test]
+fn language_preference_survives_detection_and_command_overrides() {
+    let mut s = Session::default();
+    let language = |s: &Session, params: Value| crate::transcript::options(s, &params, "transcript.generate").unwrap().language;
+    set(&mut s, "mediaAnalysis.defaultLanguage", json!("ru"));
+    assert_eq!(language(&s, json!({})), None);
+    set(&mut s, "mediaAnalysis.languageAutoDetect", json!(false));
+    assert_eq!(language(&s, json!({})).as_deref(), Some("ru"));
+    assert_eq!(language(&s, json!({"language":"auto"})), None);
+    assert_eq!(language(&s, json!({"language":"fr"})).as_deref(), Some("fr"));
+    for (key, value) in [
+        ("mediaAnalysis.defaultLanguage", json!("ru-RU")),
+        ("mediaAnalysis.defaultLanguage", json!("auto")),
+        ("mediaAnalysis.languageAutoDetect", json!("false")),
+    ] {
+        assert!(s.execute("prefs.set", json!({"key":key,"value":value})).is_err());
+    }
+    s.prefs = Preferences::from_value(s.prefs.to_value());
+    assert_eq!(language(&s, json!({})).as_deref(), Some("ru"));
+    set(&mut s, "mediaAnalysis.languageAutoDetect", json!(true));
+    assert_eq!(language(&s, json!({})), None);
+    assert_eq!(s.prefs.media_analysis.default_language, "ru");
+}
+
+#[test]
 fn auto_transcribe_on_import_and_transcription_defaults() {
     use filmcraft_project::{Transcript, Word};
     let dir = tmp_dir("prefs-transcribe");

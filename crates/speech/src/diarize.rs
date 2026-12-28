@@ -9,8 +9,8 @@
 //!    [`Params::min_chunk`] are joined to the previous one.
 //! 2. Each chunk gets a voice vector: 40-band log-mel energies → DCT → MFCC 1–19 over the chunk's
 //!    voiced frames (within 30 dB of its loudest), then the mean and standard deviation of each
-//!    coefficient (38 values), each scaled by that coefficient's spread over all voiced frames of
-//!    the file.
+//!    coefficient (38 values), each scaled by that coefficient's spread over sampled voiced
+//!    frames across the turns. Up to six seconds of each turn are analysed.
 //! 3. Average-linkage agglomerative clustering with RMS distance merges the closest clusters
 //!    until the closest pair is farther apart than [`Params::threshold`] or only
 //!    `max_speakers` remain. Clusters holding less than 5 % of the speech are folded into their
@@ -114,9 +114,16 @@ fn rms_distance(a: &[f32], b: &[f32]) -> f32 {
 /// Label the speakers of `t` from `audio` (mono 16 kHz, the transcript's time base). Replaces
 /// `t.speakers` and every word's speaker; returns the number of speakers found.
 pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
+    let Ok(count) = diarize_with_progress(audio, t, p, || Ok::<_, std::convert::Infallible>(()));
+    count
+}
+
+/// Extract features per turn so a few words separated by hours of silence
+/// never allocate a full-length spectrogram. Poll before each bounded pass.
+pub(crate) fn diarize_with_progress<E>(audio: &[f32], t: &mut Transcript, p: &Params, mut poll: impl FnMut() -> Result<(), E>) -> Result<usize, E> {
     let ch = chunks(t, p);
     if t.words.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let one = |t: &mut Transcript| {
         t.speakers = vec![Speaker { name: "Speaker 1".into() }];
@@ -126,19 +133,39 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         1
     };
     if ch.len() < 2 {
-        return one(t);
+        return Ok(one(t));
     }
     if ch.len() > MAX_CLUSTER_CHUNKS {
-        return one(t);
+        return Ok(one(t));
     }
-    let (frames, energy, mfcc) = mfcc_frames(audio);
+    // Normal turns are about four seconds. A succession of merged short
+    // turns can span an arbitrarily large gap. Sample up to six seconds
+    // per turn, with the same 10 ms frame grid as the word timestamps.
+    let at = |time: Tick| {
+        let frame = usize::try_from((time.0 / FRAME_TICKS).max(0)).unwrap_or(usize::MAX);
+        frame.saturating_mul(crate::mel::HOP).min(audio.len())
+    };
+    let mut ranges = Vec::with_capacity(ch.len());
+    let mut energy = Vec::new();
+    let mut mfcc = Vec::new();
+    for c in &ch {
+        poll()?;
+        // chunks() produces nonempty in-bounds word ranges.
+        let start = at(t.words[c.start].start);
+        let end = at(t.words[c.end - 1].end).max(start).min(start.saturating_add(6 * SAMPLE_RATE as usize));
+        let (_, levels, features) = mfcc_frames(&audio[start..end]);
+        let base = energy.len();
+        energy.extend(levels);
+        mfcc.extend(features);
+        ranges.push(base..energy.len());
+    }
+    let frames = energy.len();
     // chunk vectors: mean and std of MFCC 1..N over voiced frames
     let dim = 2 * (N_MFCC - 1);
     let mut vecs: Vec<Vec<f32>> = Vec::new();
     let mut weight: Vec<f32> = Vec::new();
-    for c in &ch {
-        let a = ((t.words[c.start].start.0 / FRAME_TICKS).max(0) as usize).min(frames);
-        let b = ((t.words[c.end - 1].end.0 / FRAME_TICKS).max(0) as usize).min(frames).max(a);
+    for range in ranges {
+        let (a, b) = (range.start, range.end);
         let peak = energy[a..b].iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let voiced: Vec<usize> = (a..b).filter(|&f| energy[f] > peak - 30.0).collect();
         let mut v = vec![0f32; dim];
@@ -154,7 +181,7 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         vecs.push(v);
         weight.push(voiced.len() as f32);
     }
-    // scale each dimension by its spread over all voiced frames of the file (an absolute yardstick:
+    // scale each dimension by its spread over the sampled voiced frames (an absolute yardstick:
     // one voice stays close to itself however many chunks there are)
     let all: Vec<usize> = {
         let peak = energy.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -222,7 +249,7 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         clusters[near].extend(s);
     }
     if clusters.len() == 1 {
-        return one(t);
+        return Ok(one(t));
     }
     // number speakers by first appearance
     let mut label = vec![0usize; n];
@@ -244,7 +271,7 @@ pub fn diarize(audio: &[f32], t: &mut Transcript, p: &Params) -> usize {
         }
     }
     t.speakers = (0..order.len()).map(|i| Speaker { name: format!("Speaker {}", i + 1) }).collect();
-    order.len()
+    Ok(order.len())
 }
 
 #[cfg(test)]
@@ -334,6 +361,19 @@ mod tests {
         let w = |a: f64, b: f64| Word::new("x", seconds_tick(a), seconds_tick(b));
         let t = Transcript { words: vec![w(0.0, 0.5), w(0.5, 1.0), w(2.0, 2.2), w(3.0, 3.6), w(3.6, 4.4)], ..Default::default() };
         assert_eq!(chunks(&t, &Params::default()), vec![0..3, 3..5]);
+    }
+
+    #[test]
+    fn sparse_turns_are_interruptible_without_partial_labels() {
+        let words = vec![Word::new("one", seconds_tick(1.0), seconds_tick(2.0)), Word::new("two", seconds_tick(7100.0), seconds_tick(7102.0))];
+        let mut t = Transcript { words, ..Default::default() };
+        let mut calls = 0;
+        let result = diarize_with_progress(&[0.0; 32000], &mut t, &Params::default(), || {
+            calls += 1;
+            if calls == 1 { Ok(()) } else { Err("stopped") }
+        });
+        assert_eq!(result, Err("stopped"));
+        assert!(t.speakers.is_empty() && t.words.iter().all(|w| w.speaker.is_none()));
     }
 
     #[test]

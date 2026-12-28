@@ -1,87 +1,158 @@
 # Transcripts and text-based editing
 
-FilmCraft's Text panel ▸ **Transcript** tab shows the dialogue of the open sequence as text. Select
-words to mark In/Out, then extract or lift them; remove filler words and long pauses in one step;
-turn the transcript into captions. Every action is an engine command (`transcript.*`), so the CLI,
-the control channel and MCP agents can do the same.
+The **Text ▸ Transcript** tab shows the dialogue in the active sequence. Select words to mark
+In/Out, extract or lift their frames, or turn the dialogue into captions.
 
-## Model
+## Getting started on desktop
 
-- A **transcript** belongs to a media item (`Project::transcripts`, saved in the `.fcproj` since
-  schema v9). It lists **words** with media-time bounds (`Tick`s), an optional speaker index and a
-  confidence, plus the speaker names and the language. Because the times are media time, the
-  transcript stays valid however the clip is trimmed, moved, sped up or reused.
-- The **sequence transcript** is derived, never stored (`filmcraft_edit::transcript::sequence_words`):
-  audio tracks are read top first; a word is heard through the first enabled clip whose range
-  covers the word's midpoint (duplicates of the same dialogue on lower tracks read once); disabled,
-  reversed and frame-hold clips contribute nothing.
-- Speaker names come from the clip transcripts, so renaming "Speaker 1" in every transcript renames
-  it across the sequence.
+1. Open **Settings ▸ Media Analysis & Transcription** and choose a **Transcription service**.
+   To keep audio on this computer, choose **Local · Whisper**, select a **Local model** and
+   install it. For cloud recognition, enter the corresponding API key. Click **OK** to save.
+2. Open a sequence with audible dialogue. Click **Transcribe** in **Text ▸ Transcript** for the
+   full mix, or use **Sequence ▸ Transcribe Sequence…** to choose a track, language and speaker
+   labelling. You can monitor or cancel the background job in **Progress**.
+3. When the job finishes, the editor opens a separate audio sequence with the transcript.
+   Review the words in **Text ▸ Transcript**. Text edits and captions apply to the active
+   sequence. The original sequence stays intact.
+
+To edit the original clips by their words, use the source-media commands below. These attach
+transcripts to project media, so the text follows the clips wherever you use them.
+
+## Choosing a service
+
+| Transcription service | What happens to the audio |
+|---|---|
+| Automatic · ElevenLabs or local (`auto`, default) | A configured ElevenLabs key selects Scribe v2 and sends the audio to ElevenLabs. Otherwise the selected local Whisper model runs on this computer. |
+| ElevenLabs · Scribe v2 (`eleven`) | Sends audio to ElevenLabs and requests individual word timestamps. Requires an ElevenLabs key. |
+| Local · Whisper (`local`) | Runs Tiny, Base or Small locally. Requires an installed model. No API key or audio upload is needed. |
+| OpenAI · Whisper 1 (`whisper`) | Sends audio to OpenAI using the legacy `whisper-1` API. Requires an OpenAI key and explicit selection. |
+
+The editor chooses one service when a job starts. A failure stops that job without switching
+providers. Cloud use may incur charges. The desktop app shares each provider's key across the
+features that use it, including Jarvis and Vertical Videos. Turn Jarvis off before changing
+keys. **Jarvis** has its own setting for microphone recognition. The batch setting also applies
+to duplicate takes, speech protection and the transcription step of Vertical Videos.
+
+OpenAI [plans to retire the hosted Whisper 1 endpoint on February 26, 2027](https://developers.openai.com/api/docs/guides/speech-to-text#timestamps).
+The local Whisper models run independently of that endpoint. GPT Live Transcribe is available
+for microphone commands. Its realtime transcript lacks the individual word timestamps needed
+for timeline edits. See the [OpenAI file transcription guide](https://developers.openai.com/api/docs/guides/speech-to-text).
+
+### Audio and speaker labels
+
+The editor processes up to two hours of mono 16 kHz audio per recording. Each cloud request
+contains at most ten minutes of WAV audio. The editor looks for a quiet split near each boundary.
+During continuous speech it includes overlapping context and maps the returned words back to the
+recording's timebase. For a single Scribe request, speaker labelling uses Scribe's speaker IDs.
+For longer split recordings, OpenAI and local Whisper, the editor estimates speakers locally
+across the recording. Review labels before renaming speakers.
+
+When OpenAI Whisper 1 leaves a gap that sounds like speech, the editor can send the isolated
+passage to OpenAI again. It retries up to three passages of at most 30 seconds each. The total
+extra audio cannot exceed half the recording or 90 seconds, whichever is shorter.
+
+The desktop session keeps up to three eligible transcripts in memory. The editor first checks
+for an exact match of the audio samples, service, model and options. When a job needs words
+without speaker labels, such as speech protection, it can also reuse a labelled transcript
+for the same audio, service, model and language. It removes the labels from a copy. If only
+an unlabelled transcript is cached, requesting speaker labels runs transcription again.
+
+The cache holds transcripts and audio fingerprints. It excludes audio samples, paths and API keys.
+Closing the app clears the cache. Saved transcripts and rendered WAV/JSON files remain available.
 
 ## Commands
 
+### Rendered timeline or clip
+
+`voice.transcribe` returns a job ID and runs in the background. The desktop Text panel and
+Transcribe Sequence dialog request `showTranscript: true` to open the result. Calling the
+command directly leaves the source sequence active by default.
+
+| Example | Scope |
+|---|---|
+| `voice.transcribe {"scope":"timeline","track":"mix","showTranscript":true}` | Render the active timeline mix and open the new transcript sequence. |
+| `voice.transcribe {"scope":"timeline","track":"A1","language":"ru","diarize":true}` | Render A1 alone at its original timeline positions. A numeric audio track ID also works. |
+| `voice.transcribe {"scope":"clip"}` | Render one selected clip or linked video/audio pair, respecting the edit's start, trim and speed. With no selection, use the clip under the playhead. |
+| `voice.transcribe {"scope":"clip","target":{"kind":"audio","track":1,"ordinal":2}}` | Render the second clip on A1. Track and clip numbers in a target start at one. |
+
+A successful job writes a WAV and JSON pair in `Transcripts/` beside the saved project or under
+the app data directory for an unsaved project. The JSON's top-level `words` use timeline
+milliseconds (`startMs`, `endMs`). The nested `transcript.words` use ticks relative to the WAV's
+first sample. `timelineStartMs` records the origin. The editor imports the WAV and adds the
+transcript sequence in one undo step. Keep the WAV with the project.
+
+Cancellation leaves the project unchanged. A change to the project revision or active sequence
+prevents the editor from applying stale results. A finished export may still be available on disk.
+
+### Source media and text edits
+
+The direct engine commands `transcript.generate` and `sequence.transcribe` run synchronously
+and process **whole source media**, including audio outside timeline trims. With a cloud service
+this sends the whole source audio. Use `voice.transcribe` with clip scope for just the edited
+portion.
+
+Recognition commands accept `language` (for example `ru`, `en` or `auto`), `diarize` and
+`maxSpeakers` (1–32). Omitted options use the transcription preferences and the default speaker
+limit of six. An explicit catalogue `model`, such as `whisper-base`, selects local inference
+even when the current service is a cloud provider.
+
 | Command | What it does |
 |---|---|
-| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`. One undo step. |
-| `transcript.set` | Store a transcript you bring (JSON: `language`, `speakers`, `words` with `text`/`start`/`end`/`speaker`); it is sorted and made well formed. |
-| `transcript.delete` | Remove transcripts. |
-| `transcript.inspect` | The sequence transcript: words (index, text, sequence times, speaker, clip), paragraphs, speakers, the word at the playhead. |
-| `transcript.search` | Word-index ranges matching a phrase (case and punctuation ignored; the last word may be a prefix). |
-| `transcript.select` | Mark In/Out around words `from..=to` (frame-snapped outward) and move the playhead there. |
-| `transcript.extract` / `transcript.lift` | Extract (ripple) or lift the words' frames on the targeted tracks. |
-| `transcript.renameSpeaker` | Rename a speaker by name (every transcript) or by index in one `item`. |
-| `transcript.removeFillers` | Ripple-delete filler words (`fillers`, default um/uh/erm/…; phrases such as "you know" allowed). |
-| `transcript.removePauses` | Ripple-delete pauses longer than `minSeconds`, keeping `keepSeconds` of air on both sides. |
-| `transcript.createCaptions` | Lay the words out as captions on a new caption track (`maxChars`, `lines`, `minSeconds`, `maxSeconds`, `gapFrames`). |
-| `transcript.models` / `transcript.downloadModel` | List the speech models (size, licence, installed) / download one. |
+| `transcript.generate` | Transcribe `items` or one `item`. Without explicit IDs, use the Project selection, then the active sequence's enabled audio clips. Duplicate media are processed once. |
+| `sequence.transcribe` | Transcribe the media used by the active sequence's audio clips. Pass `track` as `mix`, `A1` or a numeric track ID. |
+| `transcript.set` | Import a transcript for an `item`. Supply `language`, `speakers` and `words` with `text`, `start`, `end` and optional `speaker`. Times must fall within the media duration. |
+| `transcript.delete` | Delete transcripts for `items` or one `item`. An empty parameter object deletes all transcripts. |
+| `transcript.inspect` | List sequence words, their indices and times, speakers, clips, paragraphs and the word at the playhead. |
+| `transcript.search` | Match a phrase ignoring case and punctuation. The last query word may be a prefix. |
+| `transcript.select` | Mark In/Out around word indices `from` through `to` inclusive, snapped outward to frames, and move the playhead there. |
+| `transcript.extract` / `transcript.lift` | Ripple-delete the words' frames or leave a gap on targeted tracks. |
+| `transcript.renameSpeaker` | Rename a speaker by name across transcripts or by index in one `item`. |
+| `transcript.removeFillers` | Ripple-delete filler words or phrases from the `fillers` list. Defaults include “um”, “uh” and “erm”. |
+| `transcript.removePauses` | Ripple-delete pauses of at least `minSeconds`, keeping `keepSeconds` of air on each side. |
+| `transcript.createCaptions` | Create a caption track with `maxChars`, `lines`, `minSeconds`, `maxSeconds` and `gapFrames`. |
+| `transcript.models` / `transcript.downloadModel` | List the configured service and local model catalogue, or download a local model by ID. |
 
-## Speech recognition
+### How word times follow edits
 
-Recognition goes through the `Transcriber` trait (`crates/speech`). The built-in recogniser is
-OpenAI's Whisper, run in pure Rust on [candle](https://github.com/huggingface/candle) on the CPU,
-with timestamp decoding, language detection and word times from cross-attention alignment (see the
-`filmcraft_speech::whisper` module docs). Speakers are labelled by clustering per-chunk MFCC
-statistics (`filmcraft_speech::diarize`); no model is involved.
+Each transcript belongs to a media item in `Project::transcripts` (project schema v9 onward).
+Words carry media-time bounds in `Tick`s, an optional speaker index and confidence. Subclips
+resolve to the parent media's transcript. The sequence view maps words through clip trims,
+timeline offsets and playback speed. A word belongs to the clip containing its midpoint, with
+its displayed bounds clipped to the edit. The first enabled transcribed track covering that
+midpoint takes priority, so duplicated dialogue reads once. Disabled, reversed and frame-hold
+clips contribute no words.
 
-Both are **optional features**, off by default and never built for the web:
+## Local models and builds
 
-- `whisper` (on `filmcraft-speech`, `filmcraft-engine`, and the `filmcraft` / `filmcraft-cli`
-  apps, where it also enables downloads): candle inference.
-- `download` (`speech-download` on the engine): HTTPS downloads with rustls + RustCrypto and the
-  operating system's certificate verifier.
+The desktop app enables the `whisper` feature by default. Local recognition runs on the CPU
+using [candle](https://github.com/huggingface/candle). The app downloads model files on request
+into `<data dir>/models/<id>/`. Each file is pinned to a revision of OpenAI's Hugging Face
+repositories. Desktop recognition checks file sizes and SHA-256 digests before loading a model.
+If verification fails, choose **Verify and repair** in the transcription settings.
 
-Without `whisper`, and with no recogniser installed, `transcript.generate` and Transcribe Sequence
-are disabled, with "speech-to-text is not available in this build" as the reason (`describe`,
-`command_list {"enabled_only": true}` and the menus show it); with Automatically transcribe clips
-on, `file.import` reports the same reason as a `transcription: …` entry in its `errors`.
-Without `speech-download`, `transcript.downloadModel` is disabled the same way. Transcripts can
-still be imported with `transcript.set` and edited with every other command. Hosts and tests can
-install any recogniser in `Session::transcriber`, which enables transcription in any build.
-
-### Models
-
-Weights are **never** bundled or committed. They are downloaded on request into
-`<data dir>/models/<id>/` (see `filmcraft_engine::autosave::default_data_dir`), each file pinned to a
-revision of OpenAI's Hugging Face repositories and checked against its SHA-256:
-
-| Id | Languages | Licence |
+| ID | Languages | Licence |
 |---|---|---|
-| `whisper-tiny` | multilingual | MIT (OpenAI); HF conversion Apache-2.0 |
-| `whisper-base` (default) | multilingual | MIT (OpenAI); HF conversion Apache-2.0 |
-| `whisper-small` | multilingual | MIT (OpenAI); HF conversion Apache-2.0 |
+| `whisper-tiny` | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
+| `whisper-base` (default local model) | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
+| `whisper-small` | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
+
+The engine and CLI can be built without local recognition. The desktop host supplies
+`Session::speech_host`. Other hosts and tests can install a `Transcriber` in
+`Session::transcriber`. Without either recogniser or the `whisper` feature,
+`transcript.generate` and `sequence.transcribe` are disabled. `transcript.set` remains available.
+The engine's `speech-download` feature enables `transcript.downloadModel`.
+In `transcript.models`, `available` reports built-in Whisper support and `canTranscribe` reports
+whether the engine has a recognition path. Check credentials and local files separately.
 
 ### Testing
 
-Unit and engine tests use a fake `Transcriber` (`FixedTranscriber`), so CI needs no model. The
-end-to-end test `crates/speech/tests/whisper_model.rs` (feature `whisper`) runs only when weights are
-in `target/models/<id>/` (or `$FILMCRAFT_MODELS_DIR`) and speech samples (mono 16 kHz f32 with a
-reference `.txt`) are in `target/fixtures/speech/`; it reports the word error rate and otherwise
-prints SKIPPED. Measured on 2026-10-01: `whisper-tiny`, English, 12.2 % WER over 797 words of
-the local speech samples (LibriSpeech read speech and dialogue clips) (about 9.5 minutes for the run in a release build on an
-Apple-silicon laptop CPU).
+Run `cargo test --locked -p filmcraft-engine --lib transcript` for synthetic tests of routing,
+word timing, isolation, cancellation, opening the result and undo. These tests use a fixed
+recogniser and require no keys or model files.
 
-## Limits
-
-- Transcription runs synchronously inside the command (no background job or progress bar yet).
-- Track items that refer to a subclip are looked up by the subclip's id, so a transcript made for
-  the parent media is not shown through subclip clips yet.
+The end-to-end test `crates/speech/tests/whisper_model.rs` (feature `whisper`) runs when weights
+are in `target/models/<id>/` (or `$FILMCRAFT_MODELS_DIR`) and speech samples (mono 16 kHz f32
+with a reference `.txt`) are in `target/fixtures/speech/`. Otherwise it prints SKIPPED.
+On 2026-10-01, `whisper-tiny` measured 12.2% word error rate on 797 English words from local
+LibriSpeech and dialogue samples. That release build took about 9.5 minutes on an Apple silicon
+laptop CPU.

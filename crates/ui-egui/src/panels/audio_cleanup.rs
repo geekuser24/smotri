@@ -18,6 +18,8 @@ pub struct Dialog {
     auto: bool,
     protect: bool,
     page: usize,
+    last_job: Option<u64>,
+    excluded: std::collections::BTreeSet<usize>,
     error: String,
     message: String,
 }
@@ -36,6 +38,8 @@ impl Dialog {
             auto: true,
             protect: false,
             page: 0,
+            last_job: None,
+            excluded: Default::default(),
             error: String::new(),
             message: String::new(),
         }
@@ -67,6 +71,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
     let busy = !status.is_null() && !status["finished"].as_bool().unwrap_or(true);
     if status["duplicates"].as_bool() != Some(duplicates) {
         status = Value::Null;
+    }
+    let job = status["job"].as_u64();
+    if d.last_job != job {
+        d.last_job = job;
+        d.excluded.clear();
+        d.page = 0;
+        d.analysis_settings = None;
     }
     let analysis = status.get("analysis").filter(|a| !a.is_null());
     if d.auto
@@ -147,19 +158,25 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                     changed |= r.changed();
                     app.auto.add_response("cleanup.padding", &r, "Padding");
                     let r =
-                        ui.checkbox(&mut d.protect, label("Защитить речь через AI — ElevenLabs Scribe v2", "Protect speech with AI — ElevenLabs Scribe v2"));
+                        ui.checkbox(&mut d.protect, label("Защитить слова по расшифровке", "Protect words using transcription"));
                     changed |= r.changed();
                     app.auto.add_response("cleanup.protectSpeech", &r, "Protect speech");
                 });
                 ui.small(label(
-                    "Без AI анализ выполняется локально, без отправки записи в ElevenLabs.",
-                    "Without AI, audio is analyzed locally without sending it to ElevenLabs.",
+                    "Без расшифровки паузы определяются на устройстве.",
+                    "Without transcription, pauses are detected on this device.",
                 ));
                 if changed && !status.is_null() {
                     let _ = app.session.execute("audioCleanup.cancel", json!({}));
                 }
             }
-            ui.horizontal(|ui| {
+            if (d.duplicates || d.protect) && app.session.speech_host.is_some() {
+                let name = crate::panels::settings::speech_label(app);
+                let r = ui.link(&name);
+                app.auto.add_response(if duplicates {"cleanup.duplicates.model"} else {"cleanup.silence.model"}, &r, &name);
+                if r.clicked() && let Err(e)=crate::menus::invoke(app,&ctx,"app.settings.mediaAnalysis",json!({})){ d.error=e; }
+            }
+            ui.horizontal_wrapped(|ui| {
                 analyze = button(
                     app,
                     ui,
@@ -173,14 +190,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                     ui.label(format!("{}%", status["progress"].as_u64().unwrap_or(0)));
                 }
             });
+            if running && let Some(stage) = status["status"].as_str() {
+                ui.small(crate::i18n::t(stage));
+            }
             if let Some(e) = status["error"].as_str() {
-                ui.colored_label(egui::Color32::LIGHT_RED, e);
+                ui.colored_label(egui::Color32::LIGHT_RED, crate::i18n::t(e));
             }
             if !d.message.is_empty() {
                 ui.label(&d.message);
             }
             if !d.error.is_empty() {
-                ui.colored_label(egui::Color32::LIGHT_RED, &d.error);
+                ui.colored_label(egui::Color32::LIGHT_RED, crate::i18n::t(&d.error));
             }
             if !status.is_null() && !valid {
                 ui.colored_label(egui::Color32::YELLOW, label("Проект изменился. Запусти анализ заново.", "Project changed. Analyze again."));
@@ -188,7 +208,35 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
             if let Some(a) = analysis {
                 if !d.duplicates {
                     let ranges = a["ranges"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    ui.label(format!("{}: {}", label("Найдено пауз", "Silences found"), ranges.len()));
+                    let selected = ranges.len().saturating_sub(d.excluded.len());
+                    let total:f64 = ranges.iter().enumerate().filter(|(i,_)| !d.excluded.contains(i))
+                        .filter_map(|(_,range)| range["duration"].as_i64()).map(|n| Tick(n).seconds()).sum();
+                    ui.label(format!("{} {selected} / {}  ·  {total:.2} {}", label("Пауз к удалению", "Silences to remove"), ranges.len(),label("с","s")));
+                    if !ranges.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            if button(app,ui,false,"cleanup.selectAll",label("Выбрать все","Select all"),selected<ranges.len()){
+                                d.excluded.clear();
+                            }
+                            if button(app,ui,false,"cleanup.selectNone",label("Снять все","Deselect all"),selected>0){
+                                d.excluded=(0..ranges.len()).collect();
+                            }
+                        });
+                        egui::ScrollArea::vertical().id_salt("cleanup_silences").max_height(190.).show_rows(ui,26.,ranges.len(),|ui,rows| {
+                            for i in rows {
+                                let Some(range)=ranges.get(i) else{continue};
+                                let (Some(a),Some(n))=(range["start"].as_i64(),range["duration"].as_i64()) else{continue};
+                                ui.horizontal(|ui| {
+                                    let mut include=!d.excluded.contains(&i);
+                                    let r=ui.checkbox(&mut include,format!("{:02}:{:05.2}  ·  {:.2} {}",(Tick(a).seconds()/60.).floor().max(0.) as u64,Tick(a).seconds()%60.,Tick(n).seconds(),label("с","s")));
+                                    app.auto.add_response(&format!("cleanup.silence.include.{i}"),&r,"Remove pause");
+                                    if r.changed() {if include{d.excluded.remove(&i);}else{d.excluded.insert(i);}}
+                                    if button(app,ui,false,&format!("cleanup.preview.{i}"),label("▶ Слушать","▶ Preview"),valid && !busy){
+                                        preview=Some(json!({"range":i,"job":job}));
+                                    }
+                                });
+                            }
+                        });
+                    }
                     ui.label(format!(
                         "{}: {:.1} dBFS · {}: {:.1} dBFS · {}: {:.1} dBFS",
                         label("Тихие участки", "Quiet level"),
@@ -204,9 +252,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                         d.duplicates,
                         "cleanup.apply",
                         label("OK — удалить тишину со сдвигом", "OK — ripple-delete silence"),
-                        valid && !running && !ranges.is_empty(),
+                        valid && !busy && d.excluded.len()<ranges.len(),
                     ) {
-                        apply = Some(json!({}));
+                        apply = Some(json!({"job":job,"exclude":d.excluded}));
                     }
                 } else {
                     let groups = a["groups"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -214,7 +262,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                     if groups.is_empty() {
                         ui.label(label("Безопасных повторных дублей не найдено.", "No safely bounded repeated takes found."));
                     }
-                    if let Some(group) = groups.get(d.page) {
+                    ui.small(format!("{} {}", label("Найдено фраз","Phrases found"),status["candidateCount"].as_u64().unwrap_or(0)));
+                    if !groups.is_empty() {
                         ui.horizontal(|ui| {
                             if button(app, ui, d.duplicates, "cleanup.previous", "←", d.page > 0) {
                                 d.page -= 1;
@@ -224,6 +273,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                                 d.page += 1;
                             }
                         });
+                    }
+                    if let Some(group) = groups.get(d.page) {
                         ui.label(format!("{}: {:.1}%", label("Минимальное совпадение в группе", "Minimum match in group"),
                             group["similarity_percent"].as_f64().unwrap_or(100.)));
                         let resolved = group["resolved"].as_bool().unwrap_or(false);
@@ -234,9 +285,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                             if let Some(takes) = group["takes"].as_array() {
                                 for (i, t) in takes.iter().enumerate() {
                                     ui.group(|ui| {
-                                        ui.label(format!("{} {}", label("Дубль", "Take"), i + 1));
+                                        let length=Tick(t["end"].as_i64().unwrap_or_default().saturating_sub(t["start"].as_i64().unwrap_or_default())).seconds();
+                                        ui.label(format!("{} {}  ·  {:.2} {}", label("Дубль", "Take"), i + 1,length,label("с","s")));
                                         ui.label(t["text"].as_str().unwrap_or(""));
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             if button(
                                                 app,
                                                 ui,
@@ -245,7 +297,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                                                 label("▶ Прослушать / посмотреть", "▶ Preview"),
                                                 valid && !resolved && !pending_similarity,
                                             ) {
-                                                preview = Some(json!({"group":d.page,"take":i}));
+                                                preview = Some(json!({"job":job,"similarityPercent":d.similarity,"group":d.page,"take":i}));
                                             }
                                             if button(
                                                 app,
@@ -255,7 +307,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
                                                 label("Оставить этот дубль", "Keep this take"),
                                                 valid && !resolved && !pending_similarity,
                                             ) {
-                                                apply = Some(json!({"group":d.page,"keep":i}));
+                                                apply = Some(json!({"job":job,"similarityPercent":d.similarity,"group":d.page,"keep":i}));
                                             }
                                         });
                                     });
@@ -291,7 +343,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
     if regroup {
         app.stop();
         app.audio_cleanup.preview_end = None;
-        match app.session.execute("audioCleanup.regroup", json!({"similarityPercent":d.similarity})) {
+        match app.session.execute("audioCleanup.regroup", json!({"job":job,"similarityPercent":d.similarity})) {
             Ok(_) => {
                 d.page = 0;
                 d.error.clear();
@@ -300,18 +352,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect, duplica
             Err(e) => d.error = e.to_string(),
         }
     }
-    if let Some(p) = preview {
-        match app.session.execute("audioCleanup.preview", p) {
-            Ok(v) => {
-                if let (Some(a), Some(b)) = (v["start"].as_i64(), v["end"].as_i64()) {
-                    app.stop();
-                    app.session.set_playhead(Tick(a));
-                    app.audio_cleanup.preview_end = Some(Tick(b));
-                    app.play(1.);
-                }
-            }
-            Err(e) => d.error = e.to_string(),
-        }
+    if let Some(p) = preview
+        && let Err(e) = preview_command(app, &p)
+    {
+        d.error = e;
     }
     if let Some(p) = apply {
         app.stop();
@@ -348,8 +392,36 @@ pub fn preview_command(app: &mut FilmcraftApp, p: &Value) -> Result<Value, Strin
     let a = v["start"].as_i64().ok_or("Invalid take start")?;
     let b = v["end"].as_i64().ok_or("Invalid take end")?;
     app.stop();
-    app.session.set_playhead(Tick(a));
-    app.audio_cleanup.preview_end = Some(Tick(b));
+    let margin = if p.get("range").is_some() { Tick::from_units(500, 1000).0 } else { 0 };
+    let begin = Tick(a.saturating_sub(margin).max(0));
+    let end = Tick(b.saturating_add(margin)).min(app.session.active_sequence().map_or(Tick(b), |seq| seq.duration()));
+    app.session.set_playhead(begin);
+    app.audio_cleanup.preview_end = Some(end);
     app.play(1.);
     Ok(v)
+}
+
+/// Voice commands from a visible review must respect the same choices as its button.
+pub(crate) fn review_params(app: &mut FilmcraftApp, params: &mut Value) -> Result<(), String> {
+    if !params.is_object() {
+        return Err("Invalid review parameters".to_owned());
+    }
+    let status = filmcraft_engine::audio_cleanup::inspect(&mut app.session, &Value::Null).map_err(|e| e.to_string())?;
+    if let Some(d) = app.audio_cleanup.silence.as_ref()
+        && d.last_job.is_some()
+        && d.last_job == status["job"].as_u64()
+        && !d.excluded.is_empty()
+        && params.as_object().is_some_and(|p| p.is_empty())
+    {
+        *params = json!({"job":d.last_job,"exclude":d.excluded});
+    }
+    if let Some(d) = app.audio_cleanup.duplicates.as_ref()
+        && d.last_job.is_some()
+        && d.last_job == status["job"].as_u64()
+        && params.get("group").is_some()
+        && params.get("similarityPercent").is_none()
+    {
+        params["similarityPercent"] = json!(d.similarity);
+    }
+    Ok(())
 }

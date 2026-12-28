@@ -39,6 +39,7 @@ pub struct Analysis {
 }
 pub struct Review {
     pub max_seconds: u32,
+    pub recognition: (String, String, Option<String>),
     pub job: u64,
     pub source: ItemId,
     pub snapshot: Arc<Project>,
@@ -196,12 +197,16 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     if seq.audio_tracks.iter().all(|t| t.items.is_empty()) {
         return Err(err("Sequence has no audio"));
     }
-    let transcriber = s.transcriber.clone().ok_or_else(|| err("Configure ElevenLabs in Settings > Vertical Videos"))?;
+    let transcriber = s.batch_transcriber().ok_or_else(|| err("Select a speech model in Settings → Media Analysis & Transcription"))?;
+    let ma = &s.prefs.media_analysis;
+    let options = filmcraft_speech::Options { language: (!ma.language_auto_detect).then(|| ma.default_language.clone()), diarize: false, ..Default::default() };
+    let provider_id = if s.speech_host.is_some() && s.transcriber.is_none() { transcriber.id() } else { ma.provider.clone() };
+    let recognition = (provider_id, ma.whisper_model.clone(), options.language.clone());
     let analyst = s.shorts_analyst.clone().filter(|a| a.configured()).ok_or_else(|| err("Configure OpenAI in Settings > Vertical Videos"))?;
     let cached = s
         .shorts
         .as_ref()
-        .filter(|r| r.source == source && context_matches(&r.snapshot, &s.project, source))
+        .filter(|r| r.source == source && r.recognition == recognition && context_matches(&r.snapshot, &s.project, source))
         .and_then(|r| lock(&r.transcript).clone().or_else(|| lock(&r.result).as_ref().map(|a| a.transcript.clone())));
     seq.settings.sample_rate = 16000;
     let snapshot = s.project.clone();
@@ -243,7 +248,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(err("Restore offline media before analysis"));
                 }
                 transcriber
-                    .transcribe(&audio, &Default::default(), &mut |f, status| {
+                    .transcribe(&audio, &options, &mut |f, status| {
                         prog.done.store(30 + (f.clamp(0., 1.) * 40.) as u64, Ordering::Relaxed);
                         *lock(&prog.status) = status.into();
                         !prog.cancel.load(Ordering::Acquire)
@@ -281,7 +286,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     std::thread::Builder::new().name("Shorts analysis".into()).spawn(run).map_err(|e| err(e.to_string()))?;
     let id = job.id;
     s.jobs.push(job);
-    s.shorts = Some(Review { max_seconds: max as u32, job: id, source, snapshot, result: output, transcript });
+    s.shorts = Some(Review { recognition, max_seconds: max as u32, job: id, source, snapshot, result: output, transcript });
     Ok(json!({"job":id}))
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -653,6 +658,7 @@ mod tests {
             ..Default::default()
         };
         s.shorts = Some(Review {
+            recognition: ("auto".into(), "whisper-base".into(), None),
             max_seconds: 30,
             job: 0,
             source,

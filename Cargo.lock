@@ -1736,6 +1736,7 @@ dependencies = [
  "rustls-rustcrypto",
  "security-framework",
  "serde_json",
+ "sha2",
  "subtle",
  "sys-locale",
  "tungstenite",

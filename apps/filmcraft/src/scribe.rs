@@ -1,74 +1,182 @@
-//! Batch Scribe v2; independent of the microphone/realtime connection.
-use filmcraft_project::{Transcript, transcript::Word};
+//! Clip/timeline transcription. Bind one model to the whole job. Never switch
+//! providers after a failure or upload on an explicit local request.
+mod cloud;
+mod local;
+
+use filmcraft_project::Transcript;
 use filmcraft_speech::{Options, ProgressFn, SpeechError, Transcriber};
-pub struct Scribe;
-impl Transcriber for Scribe {
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+const RATE: usize = filmcraft_speech::SAMPLE_RATE as usize;
+const MAX_AUDIO: usize = RATE * 7200;
+type Result<T> = std::result::Result<T, SpeechError>;
+fn fail(message: impl Into<String>) -> SpeechError {
+    SpeechError::Io(message.into())
+}
+fn check(progress: ProgressFn, fraction: f32, stage: &str) -> Result<()> {
+    if progress(fraction, stage) { Ok(()) } else { Err(SpeechError::Cancelled) }
+}
+
+#[derive(Default)]
+pub struct Host {
+    cache: Shared,
+}
+type Shared = Arc<Mutex<VecDeque<Entry>>>;
+struct Entry {
+    hash: [u8; 32],
+    options: Options,
+    transcript: Arc<Transcript>,
+}
+struct Recognizer {
+    inner: Arc<dyn Transcriber>,
+    cache: Shared,
+}
+struct Missing;
+impl Transcriber for Missing {
     fn id(&self) -> String {
-        "elevenlabs-scribe-v2".into()
+        "unknown".into()
     }
-    fn transcribe(&self, audio: &[f32], _: &Options, progress: ProgressFn) -> Result<Transcript, SpeechError> {
-        let fail = |s: &str| SpeechError::Io(s.into());
-        if audio.len() > 16000 * 60 * 60 * 2 {
-            return Err(fail("Scribe: maximum duration is two hours"));
+    fn transcribe(&self, _: &[f32], _: &Options, _: ProgressFn) -> Result<Transcript> {
+        Err(fail("Choose a supported transcription service in Settings"))
+    }
+}
+impl filmcraft_engine::SpeechHost for Host {
+    fn recognizer(&self, provider: &str, local_model: &str) -> Arc<dyn Transcriber> {
+        let inner: Arc<dyn Transcriber> = match provider {
+            "auto" if crate::credentials::load(false).is_none() => Arc::new(local::Local(local_model.into())),
+            "local" => Arc::new(local::Local(local_model.into())),
+            "auto" | "eleven" => Arc::new(cloud::Service::Eleven),
+            "whisper" => Arc::new(cloud::Service::OpenAi),
+            _ => Arc::new(Missing),
+        };
+        Arc::new(Recognizer { inner, cache: self.cache.clone() })
+    }
+}
+
+impl Transcriber for Recognizer {
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+    fn transcribe(&self, audio: &[f32], opts: &Options, progress: ProgressFn) -> Result<Transcript> {
+        if audio.is_empty() || audio.len() > MAX_AUDIO {
+            return Err(fail("Select audio up to two hours long"));
         }
-        if !progress(0.05, "Scribe v2: uploading audio") {
-            return Err(SpeechError::Cancelled);
-        }
-        let key = crate::credentials::load(false).ok_or_else(|| fail("Configure the shared ElevenLabs key in Settings"))?;
-        let boundary = "SmotriScribeAudioBoundary2026";
-        let mut body = Vec::new();
-        for (k, v) in [("model_id", "scribe_v2"), ("timestamps_granularity", "word"), ("tag_audio_events", "false"), ("diarize", "false")] {
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
-        }
-        body.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"timeline.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
-        );
-        body.extend_from_slice(&filmcraft_media::wav::write_wav16(audio, 1, 16000));
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::Rustls)
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls_rustcrypto::provider()))
-                    .build(),
-            )
-            .timeout_connect(Some(std::time::Duration::from_secs(30)))
-            .timeout_global(Some(std::time::Duration::from_secs(600)))
-            .build()
-            .into();
-        let mut response = agent
-            .post("https://api.elevenlabs.io/v1/speech-to-text")
-            .header("xi-api-key", &key)
-            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
-            .send(&body)
-            .map_err(|e| match e {
-                ureq::Error::StatusCode(code) => SpeechError::Io(format!("Scribe v2: HTTP {code}")),
-                ureq::Error::RedirectFailed => fail("Scribe v2: service redirected the upload; check regional availability or VPN"),
-                ureq::Error::Timeout(_) => fail("Scribe v2: connection timed out"),
-                ureq::Error::HostNotFound => fail("Scribe v2: DNS lookup failed"),
-                ureq::Error::Io(e) => SpeechError::Io(format!("Scribe v2: network error ({:?})", e.kind())),
-                ureq::Error::Http(_) => fail("Scribe v2: invalid request headers; re-enter the API key"),
-                _ => fail("Scribe v2: TLS or connection failed"),
-            })?;
-        if !progress(0.95, "Scribe v2: reading word timestamps") {
-            return Err(SpeechError::Cancelled);
-        }
-        let bytes = response.body_mut().with_config().limit(32 * 1024 * 1024).read_to_vec().map_err(|_| fail("Scribe v2: response too large or unreadable"))?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| fail("Scribe v2: invalid response"))?;
-        let words = value.get("words").and_then(|v| v.as_array()).ok_or_else(|| fail("Scribe v2: no word timestamps"))?;
-        let duration = audio.len() as f64 / 16000.;
-        let mut tr = Transcript { source: self.id(), language: value["language_code"].as_str().unwrap_or("auto").into(), ..Default::default() };
-        for w in words {
-            if w["type"].as_str() != Some("word") {
-                continue;
+        check(progress, 0.0, "Checking audio")?;
+        // Hash exactly what is being recognized, including edits and mix changes.
+        // Never keep samples, file paths or credentials in the session cache.
+        let mut digest = Sha256::new();
+        digest.update(self.id().as_bytes());
+        let mut audible = false;
+        let mut buf = Vec::with_capacity(64 * 1024);
+        for (i, chunk) in audio.chunks(16_384).enumerate() {
+            if i % 16 == 0 {
+                check(progress, 0.03 * (i * 16_384) as f32 / audio.len() as f32, "Checking audio")?;
             }
-            let text = w["text"].as_str().ok_or_else(|| fail("Scribe v2: invalid word"))?;
-            let a = w["start"].as_f64().filter(|n| n.is_finite() && *n >= 0. && *n <= duration).ok_or_else(|| fail("Scribe v2: invalid start time"))?;
-            let b = w["end"].as_f64().filter(|n| n.is_finite() && *n >= a && *n <= duration + 0.1).ok_or_else(|| fail("Scribe v2: invalid end time"))?;
-            tr.words.push(Word::new(text, filmcraft_speech::seconds_tick(a), filmcraft_speech::seconds_tick(b.min(duration))));
+            buf.clear();
+            for x in chunk {
+                if !x.is_finite() {
+                    return Err(fail("Invalid audio sample"));
+                }
+                audible |= x.abs() >= 1.0 / 32768.;
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            digest.update(&buf);
         }
-        tr.normalize();
+        if !audible {
+            return Err(fail("No audible speech. Check the selected audio and track mute settings."));
+        }
+        let hash: [u8; 32] = digest.finalize().into();
+        // A labelled result also contains all the timings needed for speech
+        // protection. Reuse it for a plain transcript, never the other way
+        // around. Strip speaker identity from the copy, not the cached entry.
+        let hit = {
+            let cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache
+                .iter()
+                .rev()
+                .find(|e| e.hash == hash && e.options == *opts)
+                .or_else(|| cache.iter().rev().find(|e| e.hash == hash && !opts.diarize && e.options.diarize && e.options.language == opts.language))
+                .map(|e| (e.transcript.clone(), e.options.diarize))
+        };
+        if let Some((tr, labeled)) = hit {
+            check(progress, 1.0, "Using cached transcription")?;
+            let mut plain = (*tr).clone();
+            if labeled && !opts.diarize {
+                plain.speakers.clear();
+                for word in &mut plain.words {
+                    word.speaker = None;
+                }
+            }
+            return Ok(plain);
+        }
+        let tr = self.inner.transcribe(audio, opts, &mut |f, t| progress(0.03 + 0.96 * f.clamp(0., 1.), t))?;
+        check(progress, 1.0, "Transcription complete")?;
+        if tr.words.is_empty() {
+            return Err(fail("No words recognized. Check the language or choose another speech model."));
+        }
+        tr.check().map_err(fail)?;
+        if tr.words.len() <= 50_000 && tr.words.iter().map(|w| w.text.len()).sum::<usize>() <= 4 * 1024 * 1024 {
+            let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= 3 {
+                cache.pop_front();
+            }
+            cache.push_back(Entry { hash, options: opts.clone(), transcript: Arc::new(tr.clone()) });
+        }
         Ok(tr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filmcraft_engine::SpeechHost;
+    use filmcraft_speech::{FixedTranscriber, sample_tick};
+    #[test]
+    fn exact_audio_reuses_words_only_for_matching_options_and_model() {
+        let model = Recognizer {
+            inner: Arc::new(FixedTranscriber {
+                id: "stub".into(),
+                transcript: Transcript { words: vec![filmcraft_project::Word::new("one", sample_tick(0), sample_tick(8))], ..Default::default() },
+            }),
+            cache: Shared::default(),
+        };
+        let mut audio = [0.1; 128];
+        let mut opts = Options::default();
+        let reused = |a: &[f32], o: &Options| {
+            let mut hit = false;
+            model
+                .transcribe(a, o, &mut |_, s| {
+                    hit |= s == "Using cached transcription";
+                    true
+                })
+                .unwrap();
+            hit
+        };
+        assert!(!reused(&audio, &opts));
+        assert!(reused(&audio, &opts));
+        audio[8] = 0.2;
+        assert!(!reused(&audio, &opts));
+        opts.language = Some("ru".into());
+        assert!(!reused(&audio, &opts));
+        opts.diarize = false;
+        assert!(reused(&audio, &opts));
+        opts.language = Some("en".to_owned());
+        assert!(!reused(&audio, &opts));
+        opts.diarize = true;
+        assert!(!reused(&audio, &opts));
+        assert_eq!(model.cache.lock().unwrap().len(), 3);
+        assert!(matches!(model.transcribe(&audio, &opts, &mut |_, _| false), Err(SpeechError::Cancelled)));
+        assert!(model.transcribe(&[0.; 128], &opts, &mut |_, _| true).is_err());
+        assert!(model.transcribe(&[f32::NAN], &opts, &mut |_, _| true).is_err());
+        assert!(model.transcribe(&[], &opts, &mut |_, _| true).is_err());
+    }
+    #[test]
+    fn explicit_choices_do_not_fall_back_to_another_service() {
+        let host = Host::default();
+        for (choice, id) in [("local", "whisper-small"), ("eleven", "elevenlabs-scribe-v2"), ("whisper", "openai-whisper-1"), ("live", "unknown")] {
+            assert_eq!(host.recognizer(choice, "whisper-small").id(), id);
+        }
     }
 }
