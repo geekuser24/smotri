@@ -174,6 +174,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("soundpad.import", "Import sound", [], None),
     uic!("soundpad.inspect", "Inspect SoundPad", [], None),
     uic!("inserts.search", "Search GIFs", [], None),
+    uic!("inserts.preview", "Preview GIF", [], None),
+    uic!("inserts.stop", "Stop GIF preview", [], None),
     uic!("inserts.import", "Import GIF", [], None),
     uic!("inserts.inspect", "Inspect Inserts", [], None),
     uic!("app.settings.downloader", "Downloader", ["Edit", "Preferences"], None),
@@ -718,28 +720,24 @@ pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &s
 /// Snapshot OS files/image present at Copy/Cut. Many platforms keep a previous file list after
 /// `copy_text`, so Paste would otherwise import those files instead of the clips (#697).
 fn remember_stale_clipboard_media(app: &mut FilmcraftApp) {
-    app.stale_clipboard_media = app.hooks.clipboard_media.as_mut().and_then(|f| f()).as_ref().map(clipboard_media_key);
+    app.stale_clipboard_media = if let Some(count) = &app.hooks.clipboard_change_count {
+        Some(format!("revision:{}", count()))
+    } else {
+        app.hooks.clipboard_media.as_mut().and_then(|f| f()).as_ref().map(clipboard_media_key)
+    };
 }
 
 fn clipboard_media_key(media: &crate::ClipboardMedia) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(media).hash(&mut hasher);
     match media {
-        crate::ClipboardMedia::Error(message) => format!("error:{message}"),
-        crate::ClipboardMedia::Gif(bytes) => {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut h);
-            format!("gif:{}", h.finish())
-        }
-        crate::ClipboardMedia::Files(paths) => format!("files:{}", paths.join("\0")),
-        crate::ClipboardMedia::Image { width, height, rgba } => {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in rgba {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            format!("img:{width}x{height}:{h}")
-        }
+        crate::ClipboardMedia::Error(message) => message.hash(&mut hasher),
+        crate::ClipboardMedia::Gif(bytes) => bytes.hash(&mut hasher),
+        crate::ClipboardMedia::Files(paths) => paths.hash(&mut hasher),
+        crate::ClipboardMedia::Image { width, height, rgba } => (width, height, rgba).hash(&mut hasher),
     }
+    format!("contents:{}", hasher.finish())
 }
 
 /// Copied clips live in the session, but on Windows and Linux Ctrl+V only reaches the app when the
@@ -758,13 +756,24 @@ fn put_clip_names_on_system_clipboard(app: &FilmcraftApp, ctx: &egui::Context) {
 /// Paste the files or the image on the system clipboard: placed on the Timeline when it has focus,
 /// imported into the shown bin in the Project panel. None when the clipboard holds neither.
 fn paste_clipboard_media(app: &mut FilmcraftApp, insert: bool) -> Option<Result<Value, String>> {
-    let media = (app.hooks.clipboard_media.as_mut()?)()?;
-    if let crate::ClipboardMedia::Error(message) = &media {
-        return Some(Err(message.clone()));
+    if let Some(stale) = &app.stale_clipboard_media
+        && let Some(count) = &app.hooks.clipboard_change_count
+    {
+        if *stale == format!("revision:{}", count()) {
+            return None;
+        }
+        app.stale_clipboard_media = None;
     }
-    if app.stale_clipboard_media.as_ref() == Some(&clipboard_media_key(&media)) {
+    let Some(media) = (app.hooks.clipboard_media.as_mut()?)() else {
+        app.stale_clipboard_media = None;
+        return None;
+    };
+    // Hosts without a native revision compare contents only while a previous Copy/Cut is
+    // relevant. Once the clipboard changes, copying the original file again must work.
+    if app.stale_clipboard_media.as_ref().is_some_and(|stale| *stale == clipboard_media_key(&media)) && !matches!(media, crate::ClipboardMedia::Error(_)) {
         return None;
     }
+    app.stale_clipboard_media = None;
     let paths = match media {
         crate::ClipboardMedia::Files(paths) => paths,
         crate::ClipboardMedia::Error(message) => return Some(Err(message)),
@@ -785,8 +794,7 @@ fn paste_clipboard_media(app: &mut FilmcraftApp, insert: bool) -> Option<Result<
 
 /// A compressed PNG of a clipboard image; an error when its size and pixels disagree.
 fn encode_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
-    let size = width.checked_mul(height).and_then(|n| n.checked_mul(4)).ok_or("Clipboard image is too large")?;
-    if width == 0 || height == 0 || width > 32768 || height > 32768 || size > 256 * 1024 * 1024 || size != rgba.len() {
+    if filmcraft_engine::paste_media::clipboard_rgba_len(width, height) != Some(rgba.len()) {
         return Err("Invalid or oversized clipboard image".into());
     }
     let (w, h) = (u32::try_from(width).map_err(|e| e.to_string())?, u32::try_from(height).map_err(|e| e.to_string())?);
@@ -1033,6 +1041,30 @@ pub fn external_commands() -> Vec<filmcraft_engine::shortcuts::CommandInfo> {
         v.push(CommandInfo::new(&panel_command_id(p), p.title(), &["Window"], p.window_shortcut()));
     }
     v
+}
+
+pub(crate) fn compact_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("interface-language"), app.ui.language));
+    let mut clicked = None;
+    let r = ui.menu_button("…", |ui| {
+        let items = menu_items(app);
+        let labels = app.session.prefs.labels.clone();
+        ui.set_min_width(170.);
+        for top in MENUS {
+            let r = ui.menu_button(app.ui.language.tr(top), |ui| {
+                let mine: Vec<_> = items.iter().filter(|i| i.path.first().map(String::as_str) == Some(top)).collect();
+                ui.set_min_width(260.);
+                menu_level(ui, &mine, 1, &mut clicked, &mut app.auto, &labels);
+            });
+            app.auto.add_response(&format!("menu.{top}"), &r.response, top);
+        }
+    });
+    let label = if app.ui.language == crate::i18n::Language::Ru { "Меню" } else { "Menu" };
+    app.auto.add_response("header.menu", &r.response, label);
+    r.response.on_hover_text(label);
+    if let Some(id) = clicked {
+        let _ = invoke(app, ui.ctx(), &id, json!({}));
+    }
 }
 
 /// Draw the in-window menu bar.

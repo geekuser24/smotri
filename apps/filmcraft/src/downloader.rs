@@ -35,9 +35,11 @@ impl NativeDownloader {
         let (tx, rx) = mpsc::sync_channel(32);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let lang = i18n::current();
         thread::Builder::new()
             .name("filmcraft-downloader".into())
             .spawn(move || {
+                i18n::set_current(lang);
                 let failure = tx.clone();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(tx, stop))).is_err() {
                     let _ = failure.send(Event::Finished(Err("Downloader worker failed; try again".into())));
@@ -50,13 +52,13 @@ impl NativeDownloader {
     }
 }
 impl Host for NativeDownloader {
-    fn probe(&mut self, url: String, prefs: DownloaderPrefs) -> Result<(), String> {
+    fn probe(&mut self, url: String, prefs: DownloaderPrefs, cookies: Option<Arc<str>>) -> Result<(), String> {
         if !valid_url(&url) {
             return Err("Invalid URL".into());
         }
         self.start(move |tx, cancel| {
             let result = (|| {
-                let mut command = base(&prefs)?;
+                let (mut command, _jar) = base(&prefs, cookies.as_deref())?;
                 command.args(["--dump-single-json", "--skip-download", "--no-warnings", "--", &url]);
                 let out = run(command, &cancel, &tx, Duration::from_secs(150), false)?;
                 parse_info(&out)
@@ -64,12 +66,12 @@ impl Host for NativeDownloader {
             let _ = tx.send(Event::Info(result));
         })
     }
-    fn download(&mut self, url: String, quality: String, folder: PathBuf, prefs: DownloaderPrefs) -> Result<(), String> {
+    fn download(&mut self, url: String, quality: String, folder: PathBuf, prefs: DownloaderPrefs, cookies: Option<Arc<str>>) -> Result<(), String> {
         if !valid_url(&url) || !valid_quality(&quality) {
             return Err("Invalid download parameters".into());
         }
         self.start(move |tx, cancel| {
-            let result = download(&url, &quality, &folder, &prefs, &cancel, &tx);
+            let result = download(&url, &quality, &folder, &prefs, cookies.as_deref(), &cancel, &tx);
             let _ = tx.send(Event::Finished(result));
         })
     }
@@ -120,10 +122,48 @@ fn tool(name: &str, custom: &str) -> Result<PathBuf, String> {
     }
     Err(format!("{}: {name}", i18n::t("Download component is missing. Reinstall the complete Smotri application")))
 }
-fn base(prefs: &DownloaderPrefs) -> Result<Command, String> {
+// --cookies is an input AND an output. Never pass the original file to
+// yt-dlp. A per-operation jar is destroyed on success, error or cancellation.
+fn private_jar(prefs: &DownloaderPrefs, pasted: Option<&str>) -> Result<Option<tempfile::NamedTempFile>, String> {
+    let error = || i18n::t("Could not prepare cookies. Check the file format and permissions.").to_string();
+    let mut bytes = Vec::new();
+    const MAX: u64 = 8 * 1024 * 1024;
+    if let Some(text) = pasted {
+        if text.len() > 2 * 1024 * 1024 {
+            return Err(error());
+        }
+        bytes.extend_from_slice(text.as_bytes());
+    } else if prefs.cookie_source == "file" {
+        let path = Path::new(&prefs.cookie_file);
+        if !path.is_file() {
+            return Err(i18n::t("Choose an existing Netscape cookies file in Settings").to_string());
+        }
+        let input = std::fs::File::open(path).map_err(|_| error())?;
+        input.take(MAX + 1).read_to_end(&mut bytes).map_err(|_| error())?;
+    } else {
+        return Ok(None);
+    }
+    if bytes.len() > MAX as usize || bytes.contains(&0) {
+        return Err(error());
+    }
+    let txt = std::str::from_utf8(&bytes).map_err(|_| error())?.trim_start_matches('\u{feff}');
+    if !matches!(txt.lines().next(), Some("# Netscape HTTP Cookie File" | "# HTTP Cookie File")) {
+        return Err(error());
+    }
+    let mut jar = tempfile::Builder::new().prefix("smotri-").tempfile().map_err(|_| error())?;
+    jar.write_all(txt.as_bytes()).map_err(|_| error())?;
+    if !txt.ends_with('\n') {
+        jar.write_all(b"\n").map_err(|_| error())?;
+    }
+    jar.flush().map_err(|_| error())?;
+    Ok(Some(jar))
+}
+
+fn base(prefs: &DownloaderPrefs, pasted: Option<&str>) -> Result<(Command, Option<tempfile::NamedTempFile>), String> {
     let mut c = Command::new(tool("yt-dlp", &prefs.yt_dlp)?);
     c.args([
         "--ignore-config",
+        "--no-plugin-dirs",
         "--no-playlist",
         "--no-colors",
         "--newline",
@@ -143,21 +183,20 @@ fn base(prefs: &DownloaderPrefs) -> Result<Command, String> {
     if let Ok(deno) = tool("deno", "") {
         c.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
-    match prefs.cookie_source.as_str() {
-        "none" => {}
-        "chrome" | "edge" | "firefox" | "safari" | "brave" => {
-            c.args(["--cookies-from-browser", &prefs.cookie_source]);
-        }
-        "file" => {
-            if !Path::new(&prefs.cookie_file).is_file() {
-                return Err(i18n::t("Choose an existing Netscape cookies file in Settings").into());
+    let jar = private_jar(prefs, pasted)?;
+    if let Some(jar) = &jar {
+        c.arg("--cookies").arg(jar.path());
+    } else {
+        match prefs.cookie_source.as_str() {
+            "none" => {}
+            "chrome" | "firefox" | "safari" | "edge" | "brave" | "chromium" | "opera" | "vivaldi" => {
+                c.args(["--cookies-from-browser", &prefs.cookie_source]);
             }
-            c.arg("--cookies").arg(&prefs.cookie_file);
+            _ => return Err("Unsupported cookies source".into()),
         }
-        _ => return Err("Unsupported cookies source".into()),
     }
     c.stdin(Stdio::null());
-    Ok(c)
+    Ok((c, jar))
 }
 fn parse_info(bytes: &[u8]) -> Result<MediaInfo, String> {
     if bytes.len() > 8 * 1024 * 1024 {
@@ -168,15 +207,23 @@ fn parse_info(bytes: &[u8]) -> Result<MediaInfo, String> {
     {
         return Err(i18n::t("Use a single recorded video link; playlists and live streams are not supported yet").into());
     }
+    if v["has_drm"] == true {
+        return Err(i18n::t("DRM-protected media cannot be downloaded.").into());
+    }
     let mut heights = std::collections::BTreeSet::new();
     let mut audio = false;
     let mut video = false;
+    let mut blocked = false;
     let formats = v.get("formats").and_then(Value::as_array);
     if formats.is_some_and(|f| f.len() > 10_000) {
         return Err("Too many video formats".into());
     }
     for f in std::iter::once(&v).chain(formats.into_iter().flatten()) {
         if f.get("has_drm").and_then(Value::as_bool) == Some(true) {
+            blocked = true;
+            continue;
+        }
+        if f.get("protocol").and_then(Value::as_str) == Some("mhtml") || matches!(f["ext"].as_str(), Some("mhtml" | "webp" | "jpg" | "png")) {
             continue;
         }
         if f.get("acodec").and_then(Value::as_str).is_some_and(|s| s != "none") {
@@ -185,13 +232,15 @@ fn parse_info(bytes: &[u8]) -> Result<MediaInfo, String> {
         if f.get("vcodec").and_then(Value::as_str).is_some_and(|s| s != "none") {
             video = true;
         }
-        if let Some(h) = f.get("height").and_then(Value::as_u64).filter(|h| (1..=8640).contains(h)) {
+        if f["vcodec"] != "none"
+            && let Some(h) = f.get("height").and_then(Value::as_u64).filter(|h| (2..=8640).contains(h) && h % 2 == 0)
+        {
             heights.insert(h as u32);
             video = true;
         }
     }
     // Generic direct-media links may omit codec metadata until the file is downloaded.
-    if !audio && !video {
+    if !audio && !video && !blocked {
         match v.get("ext").and_then(Value::as_str) {
             Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "m3u8") => {
                 video = true;
@@ -267,6 +316,9 @@ fn classify_error(bytes: &[u8]) -> String {
     .into()
 }
 fn run(mut command: Command, cancel: &AtomicBool, events: &SyncSender<Event>, timeout: Duration, progress: bool) -> Result<Vec<u8>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(i18n::t("Download cancelled").into());
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     #[cfg(unix)]
     {
@@ -317,7 +369,12 @@ fn run(mut command: Command, cancel: &AtomicBool, events: &SyncSender<Event>, ti
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                closed = true;
+                if exit.is_none() {
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         exit = child.0.try_wait().map_err(|_| "Could not check download progress")?;
@@ -335,13 +392,22 @@ impl Drop for WorkDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn download(url: &str, quality: &str, folder: &Path, prefs: &DownloaderPrefs, cancel: &AtomicBool, events: &SyncSender<Event>) -> Result<PathBuf, String> {
+fn download(
+    url: &str,
+    quality: &str,
+    folder: &Path,
+    prefs: &DownloaderPrefs,
+    cookies: Option<&str>,
+    cancel: &AtomicBool,
+    events: &SyncSender<Event>,
+) -> Result<PathBuf, String> {
     let ffmpeg = tool("ffmpeg", &prefs.ffmpeg)?;
     std::fs::create_dir_all(folder).map_err(|_| "Cannot create the download folder")?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%f").to_string();
-    let work = WorkDir(folder.join(format!(".filmcraft-download-{stamp}")));
-    std::fs::create_dir(&work.0).map_err(|_| "Cannot create a temporary download folder")?;
-    let mut c = base(prefs)?;
+    let dir = folder.join(format!(".filmcraft-download-{stamp}"));
+    std::fs::create_dir(&dir).map_err(|_| "Cannot create a temporary download folder")?;
+    let work = WorkDir(dir);
+    let (mut c, jar) = base(prefs, cookies)?;
     let format = if quality == "audio" {
         "bestaudio/best".into()
     } else {
@@ -369,6 +435,7 @@ fn download(url: &str, quality: &str, folder: &Path, prefs: &DownloaderPrefs, ca
     .arg("--")
     .arg(url);
     let output = run(c, cancel, events, Duration::from_secs(6 * 60 * 60), true)?;
+    drop(jar);
     let source = String::from_utf8_lossy(&output)
         .lines()
         .filter_map(|l| l.strip_prefix("FC_FILE:"))
@@ -423,6 +490,15 @@ fn download(url: &str, quality: &str, folder: &Path, prefs: &DownloaderPrefs, ca
         return Err("Prepared file is empty".into());
     }
     let final_path = folder.join(format!("Download-{stamp}.{extension}"));
+    // The prepared media already lives on this volume. Commit without a second
+    // multi-GB write, and keep the exclusive-create fallback for filesystems
+    // without hard links. A collision never replaces an existing asset.
+    if cancel.load(Ordering::Acquire) {
+        return Err(i18n::t("Download cancelled").into());
+    }
+    if std::fs::hard_link(&normalized, &final_path).is_ok() {
+        return Ok(final_path);
+    }
     // Copy into a new file, never overwrite an existing project asset.
     let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).open(&final_path).map_err(|_| "Cannot save the downloaded file")?;
     let result = (|| {
@@ -463,6 +539,37 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         let c = Command::new("/usr/bin/yes");
         assert!(run(c, &AtomicBool::new(false), &tx, Duration::from_secs(3), false).is_err());
+    }
+    #[test]
+    fn cookies_are_temp_only_and_original_files_survive_writes() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        let data = "# Netscape HTTP Cookie File\nexample.org\tFALSE\t/\tTRUE\t0\tsession\ttest-only\n";
+        std::fs::write(input.path(), data).unwrap();
+        let prefs = DownloaderPrefs { cookie_source: "file".into(), cookie_file: input.path().to_string_lossy().into(), ..Default::default() };
+        for text in [None, Some(data)] {
+            let jar = private_jar(&prefs, text).unwrap().unwrap();
+            let path = jar.path().to_owned();
+            assert_ne!(path, input.path());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+            std::fs::write(&path, "changed by process").unwrap();
+            drop(jar);
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_to_string(input.path()).unwrap(), data);
+        }
+        assert!(private_jar(&prefs, Some("bad")).is_err());
+    }
+    #[test]
+    fn storyboards_are_not_video_and_protected_tracks_are_not_offered() {
+        let meta =
+            parse_info(br#"{"formats":[{"height":180,"protocol":"mhtml","vcodec":"none"},{"height":1080,"vcodec":"avc1","has_drm":true},{"acodec":"aac"}]}"#)
+                .unwrap();
+        assert!(meta.audio && !meta.video && meta.heights.is_empty());
+        assert!(parse_info(br#"{"ext":"mp4","has_drm":true}"#).is_err());
     }
     #[test]
     fn metadata_is_bounded_and_sanitized() {

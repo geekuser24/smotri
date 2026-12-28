@@ -432,3 +432,65 @@ fn effect_controls_copy_then_timeline_paste_changes_many_without_duplicating_cli
         assert_eq!(item.effect("motion").unwrap().f64_at("rotation", item.source_in), 45.0);
     }
 }
+
+#[test]
+fn copy_uses_native_change_count_and_accepts_identical_recopied_media() {
+    let mut d = Driver::demo("native-change-count");
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    let asked = d.clipboard(Some(red_image));
+    let revision = Rc::new(Cell::new(1_isize));
+    let count = revision.clone();
+    d.app().hooks.clipboard_change_count = Some(Box::new(move || count.get()));
+    let first = d.clips()[0].2;
+    d.app().session.execute("timeline.select", json!({"clips":[first]})).unwrap();
+    d.ok("ui.menu.invoke", json!({"id":"edit.copy"}));
+    d.ctrl_v_with_text();
+    assert_eq!(asked.get(), 0, "Copy and paste of the clip do not need to decode the old image");
+    revision.set(2);
+    d.ctrl_v_without_text(egui::Modifiers::COMMAND);
+    assert_eq!(asked.get(), 1);
+    assert!(d.dir.join("Pasted Image 1.png").is_file());
+}
+
+#[test]
+fn previous_media_is_not_blacklisted_after_clipboard_changes() {
+    let mut d = Driver::demo("stale-cleared");
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    d.clipboard(Some(red_image));
+    let first = d.clips()[0].2;
+    d.app().session.execute("timeline.select", json!({"clips":[first]})).unwrap();
+    d.ok("ui.menu.invoke", json!({"id":"edit.copy"}));
+    d.clipboard(None);
+    d.ctrl_v_with_text();
+    d.clipboard(Some(red_image));
+    d.ctrl_v_without_text(egui::Modifiers::COMMAND);
+    assert!(d.dir.join("Pasted Image 1.png").is_file());
+}
+
+#[test]
+fn a_stray_v_release_after_a_focus_change_cannot_import_media() {
+    let mut d = Driver::demo("stray-v");
+    d.ok("ui.set", json!({"focused":"Timeline"}));
+    let asked = d.clipboard(Some(red_image));
+    let before = d.clips();
+    d.ctrl_v_without_text(egui::Modifiers::NONE);
+    assert_eq!(asked.get(), 0);
+    assert_eq!(d.clips(), before);
+    d.ctrl_v_without_text(egui::Modifiers::COMMAND);
+    assert_eq!(asked.get(), 1);
+}
+
+#[test]
+fn same_frame_native_and_window_paste_type_once_in_search() {
+    let mut d = Driver::demo("search-window-paste");
+    let asked = d.clipboard(Some(red_image));
+    let (tx, rx) = channel();
+    d.app().command_inbox = Some(rx);
+    d.app().hooks.clipboard_text = Some(Box::new(|| Some("text".into())));
+    d.ok("ui.click", json!({"id":"project.search"}));
+    d.frames(3);
+    tx.send("edit.paste".into()).unwrap();
+    d.ctrl_v_with_text();
+    assert_eq!(d.app().ui.project_search, "text");
+    assert_eq!(asked.get(), 0);
+}

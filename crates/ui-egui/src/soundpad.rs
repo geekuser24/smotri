@@ -1,5 +1,7 @@
 //! MyInstants browser. Network and preview playback are provided by the desktop host.
-use crate::{FilmcraftApp, i18n};
+use crate::{FilmcraftApp, dock::PanelKind, i18n};
+mod panel;
+pub use panel::show;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, serde::Serialize)]
@@ -16,8 +18,12 @@ pub enum Event {
 pub trait Host {
     fn configured(&self) -> bool;
     fn save_key(&mut self, key: &str) -> Result<(), String>;
+    fn search_wait(&self) -> Option<std::time::Duration> {
+        None
+    }
     fn search(&mut self, query: &str, page: u32) -> Result<(), String>;
     fn download(&mut self, sound: &Sound, folder: PathBuf) -> Result<(), String>;
+    /// Replace the previous request, suppressing its eventual completion (including errors).
     fn preview(&mut self, sound: &Sound) -> Result<(), String>;
     fn stop(&mut self);
     fn poll(&mut self) -> Option<Event>;
@@ -33,6 +39,8 @@ pub struct SoundPad {
     pub preview_tail: Option<web_time::Instant>,
     pub key: String,
     pub results: Vec<Sound>,
+    active: Option<usize>,
+    reset_scroll: bool,
     page: u32,
     next: bool,
     searched: String,
@@ -41,12 +49,29 @@ pub struct SoundPad {
 }
 impl SoundPad {
     pub fn inspect(&self) -> Value {
-        json!({"query":self.query,"status":self.status,"busy":self.busy,"downloading":self.downloading,"previewing":self.previewing,"page":self.page,"next":self.next,"results":self.results})
+        json!({"query":self.query,"status":self.status,"busy":self.busy,"downloading":self.downloading,
+               "previewing":self.previewing,"previewIndex":self.active.and_then(|n| n.checked_add(1)),
+               "previewId":self.active.and_then(|n| self.results.get(n)).map(|s| &s.id),
+               "page":self.page,"next":self.next,"results":self.results})
+    }
+    fn clear_preview(&mut self) {
+        self.previewing = false;
+        self.active = None;
+        self.preview_tail = Some(web_time::Instant::now());
+    }
+    fn stop_preview(&mut self) {
+        if self.previewing {
+            if let Some(host) = self.host.as_mut() {
+                host.stop();
+            }
+            self.clear_preview();
+        }
     }
     pub fn apply_key(&mut self) -> Result<(), String> {
         if !self.key.trim().is_empty() {
             self.host.as_mut().ok_or("SoundPad requires desktop app")?.save_key(self.key.trim())?;
             self.key.clear();
+            self.status.clear();
         }
         Ok(())
     }
@@ -58,46 +83,54 @@ pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, Stri
     match id {
         "soundpad.inspect" => Ok(app.soundpad.inspect()),
         "soundpad.stop" => {
-            if let Some(h) = app.soundpad.host.as_mut() {
-                h.stop();
-            }
-            app.soundpad.previewing = false;
-            app.soundpad.preview_tail = Some(web_time::Instant::now());
+            app.soundpad.stop_preview();
             Ok(Value::Null)
         }
         "soundpad.search" => {
             if app.soundpad.busy {
                 return Err(l("Дождись завершения поиска", "Wait for the search to finish").into());
             }
-            let q = p["query"].as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= 100).ok_or("query: 1–100 characters required")?;
+            let q = p["query"]
+                .as_str()
+                .filter(|s| s.len() <= 400 && s.chars().count() <= 100)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(l("Введите от 1 до 100 символов", "query: 1–100 characters required"))?;
             let page = p.get("page").map(|v| v.as_u64().filter(|n| (1..=1000).contains(n))).unwrap_or(Some(1)).ok_or("invalid page")? as u32;
             app.soundpad.host.as_mut().ok_or("SoundPad requires desktop app")?.search(q, page)?;
+            app.soundpad.stop_preview();
+            app.soundpad.next = false;
             app.soundpad.query = q.into();
             app.soundpad.searched = q.into();
             app.soundpad.page = page;
             app.soundpad.busy = true;
             app.soundpad.results.clear();
             app.soundpad.status = l("Поиск…", "Searching…").into();
-            app.show_panel(crate::dock::PanelKind::SoundPad);
+            app.show_panel(PanelKind::SoundPad);
             Ok(Value::Null)
         }
         "soundpad.preview" | "soundpad.import" => {
-            let sound = if let Some(n) = p["index"].as_u64().and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1)) {
-                app.soundpad.results.get(n)
-            } else {
-                app.soundpad.results.iter().find(|s| Some(s.id.as_str()) == p["id"].as_str())
-            }
-            .cloned()
-            .ok_or(l("Выбери звук из текущих результатов поиска", "Choose a sound from the current search"))?;
+            let index = match (p.get("index"), p.get("id")) {
+                (Some(index), None) => index.as_u64().and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1)),
+                (None, Some(Value::String(id))) => app.soundpad.results.iter().position(|s| &s.id == id),
+                _ => None,
+            };
+            let (index, sound) = index
+                .and_then(|n| app.soundpad.results.get(n).cloned().map(|sound| (n, sound)))
+                .ok_or(l("Выберите звук из текущих результатов поиска", "Choose a sound from the current search"))?;
             if id == "soundpad.preview" {
+                app.soundpad.stop_preview();
+                app.soundpad.host.as_mut().ok_or("SoundPad requires desktop app")?.preview(&sound)?;
                 app.stop();
                 app.stop_source();
-                app.soundpad.host.as_mut().ok_or("SoundPad requires desktop app")?.preview(&sound)?;
                 app.soundpad.previewing = true;
-                app.soundpad.status = format!("{}: {}", l("Предпрослушивание", "Preview"), sound.title);
+                app.soundpad.active = Some(index);
+                if !visible(app) {
+                    app.show_panel(PanelKind::SoundPad);
+                }
             } else {
                 if app.soundpad.downloading {
-                    return Err("Sound download already running".into());
+                    return Err(l("Уже загружается другой звук", "Sound download already running").into());
                 }
                 let timeline =
                     p.get("timeline").map(|v| v.as_bool().ok_or("timeline must be boolean")).transpose()?.unwrap_or(app.session.prefs.soundpad.add_to_timeline);
@@ -142,9 +175,23 @@ pub fn place(session: &mut filmcraft_engine::Session, item: filmcraft_project::I
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+fn visible(app: &FilmcraftApp) -> bool {
+    let panel = PanelKind::SoundPad;
+    app.ui.mode == crate::state::Mode::Edit
+        && match app.ui.keys.maximized {
+            Some(active) => active == panel,
+            None => app.ui.dock.is_visible(panel) || app.ui.floating.iter().any(|g| g.panels.get(g.active) == Some(&panel)),
+        }
+}
 pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if app.soundpad.previewing && (!visible(app) || app.playback.playing || app.source_playback.clock.playing) {
+        app.soundpad.stop_preview();
+    }
     for _ in 0..16 {
         let Some(event) = app.soundpad.host.as_mut().and_then(|h| h.poll()) else { break };
+        // Events are drained after the frame. The final event also needs a redraw
+        // once no busy timer remains, e.g. to clear the active preview highlight.
+        ctx.request_repaint();
         match event {
             Event::Results(r) => {
                 app.soundpad.busy = false;
@@ -156,14 +203,17 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             format!("{}: {}", l("Найдено", "Results"), rows.len())
                         };
                         app.soundpad.results = rows;
-                        app.soundpad.next = next;
+                        app.soundpad.next = next && app.soundpad.page < 1000;
+                        app.soundpad.reset_scroll = true;
                     }
                     Err(e) => app.soundpad.status = e,
                 }
             }
             Event::PreviewFinished(r) => {
-                app.soundpad.previewing = false;
-                app.soundpad.preview_tail = Some(web_time::Instant::now());
+                if !app.soundpad.previewing {
+                    continue;
+                }
+                app.soundpad.clear_preview();
                 if let Err(e) = r {
                     app.soundpad.status = e;
                 }
@@ -176,13 +226,18 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     if !context.as_ref().is_some_and(|p| Arc::ptr_eq(p, &app.session.project)) {
                         return Err(format!("{}: {}", l("Проект изменился. Файл сохранён", "Project changed. File saved"), path.display()));
                     }
-                    let imported = app.session.execute("file.import", json!({"paths":[path]})).map_err(|e| e.to_string())?;
+                    let file = path.to_str().ok_or_else(|| format!("{}: {}", l("Недопустимый путь", "Invalid path"), path.display()))?;
+                    let imported = app
+                        .session
+                        .execute("file.import", json!({"paths":[file]}))
+                        .map_err(|e| format!("{}: {file}. {e}", l("Файл сохранён, но импорт не удался", "File saved but import failed")))?;
                     let item = imported["items"].as_array().and_then(|a| a.first()).and_then(Value::as_u64).ok_or("No imported audio item")?;
                     if let Some((seq, at)) = placement {
                         if app.session.state.active_sequence != Some(seq) {
                             return Err(l("Звук в проекте; активная секвенция изменилась", "Sound imported; active sequence changed").into());
                         }
-                        place(&mut app.session, filmcraft_project::ItemId(item), at).map_err(|e| format!("Sound imported; placement failed: {e}"))?;
+                        place(&mut app.session, filmcraft_project::ItemId(item), at)
+                            .map_err(|e| format!("{}: {e}", l("Звук в проекте, но добавить на таймлайн не удалось", "Sound imported, placement failed")))?;
                         Ok(l("Звук добавлен на свободную аудиодорожку", "Sound added to a free audio track"))
                     } else {
                         Ok(l("Звук импортирован в проект", "Sound imported into Project"))
@@ -194,7 +249,7 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
     if app.soundpad.busy || app.soundpad.downloading || app.soundpad.previewing {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(std::time::Duration::from_millis(if app.soundpad.previewing { 40 } else { 100 }));
     }
     if app.ui.settings.is_none() {
         app.soundpad.key.clear();
@@ -215,93 +270,168 @@ pub fn settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value) {
         "At the playhead on a free audio track, creating one if needed. When disabled, import into Project only.",
     ));
     ui.separator();
-    ui.label(l("API-токен MyInstants (необязательно)", "MyInstants API token (optional)"));
+    ui.label(l("API-токен MyInstants для поиска", "MyInstants API token for search"));
     if app.soundpad.host.as_ref().is_some_and(|h| h.configured()) {
         ui.label(l("Токен сохранён", "Token configured"));
     }
-    let r = ui.add(egui::TextEdit::singleline(&mut app.soundpad.key).password(true));
+    let r = ui.add(egui::TextEdit::singleline(&mut app.soundpad.key).password(true).char_limit(256));
     app.auto.add_response("soundpad.apiKey", &r, "MyInstants API token");
     ui.small(l(
-        "Без токена: до 10 запросов в минуту. Поиск отправляется MyInstants. Токен сохраняется при нажатии OK.",
-        "Without a token: up to 10 requests per minute. Searches are sent to MyInstants. Press OK to save a token.",
+        "Нажмите ОК, чтобы сохранить токен. Поисковые запросы отправляются в MyInstants. Без токена можно открыть поиск на сайте.",
+        "Press OK to save the token. Search sends queries to MyInstants. Without a token you can open the website search.",
     ));
-}
-pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect) {
-    let mut action = None;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(8.)), |ui| {
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut app.soundpad.query)
-                    .hint_text(l("Поиск звуков…", "Search sounds…"))
-                    .char_limit(100)
-                    .desired_width((ui.available_width() - 100.).max(70.)),
-            );
-            app.auto.add_response("soundpad.query", &r, "Search sounds");
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let r = ui.add_enabled(!app.soundpad.busy, egui::Button::new(i18n::t("Search")));
-            app.auto.add_response("soundpad.search", &r, "Search");
-            if r.clicked() || enter {
-                action = Some(("soundpad.search", json!({"query":app.soundpad.query})));
-            }
-        });
-        ui.horizontal(|ui| {
-            let r = ui.button(i18n::t("Settings"));
-            app.auto.add_response("soundpad.settings", &r, "Settings");
-            if r.clicked() {
-                let _ = crate::panels::settings::open(app, "soundpad");
-            }
-            let r = ui.add_enabled(app.soundpad.previewing, egui::Button::new(l("Стоп", "Stop")));
-            app.auto.add_response("soundpad.stop", &r, "Stop preview");
-            if r.clicked() {
-                action = Some(("soundpad.stop", json!({})));
-            }
-            ui.hyperlink_to("MyInstants", "https://www.myinstants.com/");
-        });
-        ui.label(&app.soundpad.status);
-        if app.soundpad.busy || app.soundpad.downloading {
-            ui.spinner();
-        }
-        egui::ScrollArea::vertical().id_salt("soundpad.results").show(ui, |ui| {
-            for (i, sound) in app.soundpad.results.iter().enumerate() {
-                ui.group(|ui| {
-                    ui.set_min_width((ui.available_width() - 12.).max(0.));
-                    ui.label(format!("{}. {}", i + 1, sound.title));
-                    ui.horizontal(|ui| {
-                        for (verb, label, on) in [("preview", l("Слушать", "Listen"), true), ("import", i18n::t("Import"), !app.soundpad.downloading)] {
-                            let r = ui.add_enabled(on, egui::Button::new(label));
-                            app.auto.add_response(&format!("soundpad.{verb}.{}", i + 1), &r, label);
-                            if r.clicked() {
-                                action = Some((if verb == "preview" { "soundpad.preview" } else { "soundpad.import" }, json!({"index":i+1})));
-                            }
-                        }
-                        ui.hyperlink_to(l("Источник", "Source"), format!("https://www.myinstants.com/en/instant/{}/", sound.id));
-                    });
-                });
-            }
-            ui.horizontal(|ui| {
-                for (id, label, page, on) in [
-                    ("previous", i18n::t("Previous"), app.soundpad.page.saturating_sub(1), app.soundpad.page > 1),
-                    ("next", i18n::t("Next"), app.soundpad.page.saturating_add(1), app.soundpad.next && app.soundpad.page < 1000),
-                ] {
-                    let r = ui.add_enabled(on && !app.soundpad.busy, egui::Button::new(label));
-                    app.auto.add_response(&format!("soundpad.{id}"), &r, label);
-                    if r.clicked() {
-                        action = Some(("soundpad.search", json!({"query":app.soundpad.searched,"page":page})));
-                    }
-                }
-            });
-        });
-    });
-    if let Some((id, p)) = action
-        && let Err(e) = command(app, id, p)
-    {
-        app.soundpad.status = e;
+    let link = ui.link(l("Как получить токен MyInstants", "How to get a MyInstants token"));
+    app.auto.add_response("soundpad.tokenHelp", &link, "MyInstants token help");
+    if link.clicked() {
+        crate::links::open(app, ui.ctx(), "https://www.myinstants.com/api/v1/?format=api");
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Default)]
+    struct Spy {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        events: std::collections::VecDeque<Event>,
+    }
+
+    impl Host for Spy {
+        fn configured(&self) -> bool {
+            false
+        }
+        fn save_key(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn search(&mut self, _: &str, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn download(&mut self, _: &Sound, _: PathBuf) -> Result<(), String> {
+            Ok(())
+        }
+        fn preview(&mut self, sound: &Sound) -> Result<(), String> {
+            self.log.borrow_mut().push(sound.id.clone());
+            Ok(())
+        }
+        fn stop(&mut self) {
+            self.log.borrow_mut().push("stop".into());
+        }
+        fn poll(&mut self) -> Option<Event> {
+            self.events.pop_front()
+        }
+    }
+
+    fn test_app() -> FilmcraftApp {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        app.soundpad.results = (1..=12).map(|i| Sound { id: format!("sound-{i}"), title: "Тест".repeat(50), url: String::new() }).collect();
+        app
+    }
+
+    #[test]
+    fn switch_once_then_hide_stops_both_and_clears_active_row() {
+        let mut app = test_app();
+        let host = Spy::default();
+        let log = host.log.clone();
+        app.soundpad.host = Some(Box::new(host));
+        let ctx = egui::Context::default();
+        command(&mut app, "soundpad.preview", json!({"index":1})).unwrap();
+        command(&mut app, "soundpad.preview", json!({"id":"sound-2"})).unwrap();
+        tick(&mut app, &ctx);
+        assert_eq!(*log.borrow(), ["sound-1", "stop", "sound-2"]);
+        assert_eq!(app.soundpad.inspect()["previewIndex"], 2);
+        assert_eq!(app.soundpad.inspect()["previewId"], "sound-2");
+        assert!(command(&mut app, "soundpad.preview", json!({"index":0,"id":"sound-1"})).is_err());
+        app.ui.dock.close(PanelKind::SoundPad);
+        tick(&mut app, &ctx);
+        assert_eq!(*log.borrow(), ["sound-1", "stop", "sound-2", "stop"]);
+        assert!(!app.soundpad.previewing && app.soundpad.active.is_none());
+        assert!(app.soundpad.preview_tail.is_some());
+    }
+
+    #[test]
+    fn actual_preview_buttons_replace_then_toggle_playback() {
+        let mut app = test_app();
+        let host = Spy::default();
+        let log = host.log.clone();
+        app.soundpad.host = Some(Box::new(host));
+        app.show_panel(PanelKind::SoundPad);
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FilmcraftApp, events| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.auto.elements.clear();
+                show(app, ui, egui::Rect::from_min_size(egui::pos2(5., 5.), egui::vec2(270., 300.)));
+            })
+            .textures_delta
+            .clear();
+            tick(app, &ctx);
+        };
+        frame(&mut app, Vec::new());
+        for index in [1, 2, 2] {
+            let [x, y, w, h] = app.auto.find(&format!("soundpad.preview.{index}")).unwrap().rect;
+            let pos = egui::pos2(x + w * 0.5, y + h * 0.5);
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                    ],
+                );
+            }
+        }
+        assert_eq!(*log.borrow(), ["sound-1", "stop", "sound-2", "stop"]);
+        assert!(!app.soundpad.previewing);
+    }
+
+    #[test]
+    fn late_import_keeps_changed_project_intact_and_releases_context() {
+        let mut app = test_app();
+        let path = PathBuf::from("late.mp3");
+        app.soundpad.host = Some(Box::new(Spy { events: [Event::Downloaded(Ok(path))].into(), ..Spy::default() }));
+        app.session.path = Some("example/project.filmcraft".into());
+        command(&mut app, "soundpad.import", json!({"index":1})).unwrap();
+        assert!(command(&mut app, "soundpad.import", json!({"index":2})).is_err());
+        app.session.execute("file.openDemoProject", json!({})).unwrap();
+        let before = app.session.project.to_json();
+        tick(&mut app, &egui::Context::default());
+        assert!(!app.soundpad.downloading && app.soundpad.context.is_none());
+        assert!(app.soundpad.status.contains("late.mp3"));
+        assert_eq!(before, app.session.project.to_json());
+    }
+
+    #[test]
+    fn narrow_panels_keep_controls_inside_and_separate_in_both_languages() {
+        let mut app = test_app();
+        app.soundpad.page = 2;
+        app.soundpad.next = true;
+        app.soundpad.query = "а".repeat(100);
+        let ctx = egui::Context::default();
+        let saved = i18n::current();
+        for lang in [i18n::Language::Ru, i18n::Language::En] {
+            i18n::set_current(lang);
+            for width in [100., 160., 220., 300., 360., 600.] {
+                let panel = egui::Rect::from_min_size(egui::pos2(16., 20.), egui::vec2(width, 260.));
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.auto.elements.clear();
+                    show(&mut app, ui, panel);
+                })
+                .textures_delta
+                .clear();
+                for id in ["query", "search", "settings", "provider", "stop", "preview.1", "import.1", "source.1", "previous", "next"] {
+                    assert!(app.auto.find(&format!("soundpad.{id}")).is_some(), "missing {id} at {width}");
+                }
+                let mut controls: Vec<egui::Rect> = Vec::new();
+                for e in &app.auto.elements {
+                    let [x, y, w, h] = e.rect;
+                    let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                    assert!(panel.contains_rect(rect), "outside {width} {e:?}");
+                    assert!(controls.iter().all(|other| !other.shrink(0.5).intersects(rect)), "overlap {width} {e:?}");
+                    controls.push(rect);
+                }
+            }
+        }
+        i18n::set_current(saved);
+    }
+
     #[test]
     fn placement_uses_free_audio_track_and_undo_restores_project() {
         let mut session = filmcraft_engine::Session::default();

@@ -2,9 +2,22 @@
 
 Window → SoundPad opens a dockable MyInstants sound browser. Search by name, listen without adding a project item, then import. Results are numbered for voice control and paginated. Stop ends preview playback; previews are capped at 60 seconds. Original MP3 files are imported in full.
 
+Choose another result to switch playback in one click, even during download or decoding. The highlighted row and the toolbar both have Stop. Changing tabs, closing SoundPad, starting a new search, or playing the Source or Program monitor cancels preview. At most two preview workers can be outstanding, allowing a cancelled network read to finish while its replacement starts. During rapid clicks the latest selection replaces any queued one. A blocked request can delay a queued preview until a worker becomes available. Cancelled completions never update the active selection.
+
+SoundPad keeps the last successfully decoded original MP3 in memory (up to 20 MB) for replay or import. No file is written until Import. In compact panels, controls use icons with hover labels. The source link opens the original MyInstants page through the editor’s browser hook. Pagination uses the submitted query and returns to the first row. The search button shows the remaining throttle time where space permits.
+
 Settings → SoundPad defaults to adding imported sounds at the captured playhead on an unlocked, enabled audio track with no overlap. If needed, one new audio track is created. Turn this off to import into Project only. Downloads are saved in `SoundPad` beside a saved project, or in the application data directory for an unsaved project. Import and timeline placement use normal undoable editor commands. If the project changes during download, the file is retained but no automatic edit is performed.
 
-MyInstants API v1 works anonymously (documented limit: 10 requests/minute). Searches are throttled to one per 7 seconds; HTTP 429 is reported without automatic retry. Optional API tokens use the Authorization header and macOS Keychain (`Smotri.SoundPad.MyInstants`), never project/preferences JSON. On other desktop platforms tokens are session-only, or supplied using `MYINSTANTS_API_TOKEN`. API access and availability depend on MyInstants. User-imported sounds are not bundled or redistributed with the editor; source links stay visible.
+The MyInstants search endpoint returned HTTP 401 without a token on 2026-12-28.
+Open **Settings → SoundPad** to enter a token and press OK. The help link opens
+[MyInstants' instructions](https://www.myinstants.com/api/v1/?format=api).
+Without a token, use **Search on website** to open a browser with your query.
+This is a manual website search. It does not import results into SoundPad.
+The editor sends no API queries until configured. Search requests have a minimum
+interval of seven seconds. HTTP 429 never triggers automatic retries.
+Tokens use the Authorization header and macOS Keychain (`Smotri.SoundPad.MyInstants`).
+Other desktop platforms use session-only tokens or `MYINSTANTS_API_TOKEN`.
+The project and preferences JSON contain no tokens. API access and availability depend on MyInstants. User-imported sounds are not bundled or redistributed with the editor; source links stay visible.
 
 Transport accepts only HTTPS MP3 URLs under `www.myinstants.com/media/sounds/`, follows no redirects, caps JSON at 1 MB, sound downloads at 20 MB and results at 50/page. Workers catch panics and report failure rather than leaving the UI busy. Files are written with exclusive creation and removed after failed writes. Preview uses the existing Rust decoder and audio output, without creating project items. During preview and a three-second tail, Jarvis accepts only stop commands so a sound saying a wake word cannot edit the project.
 
@@ -14,7 +27,7 @@ Transport accepts only HTTPS MP3 URLs under `www.myinstants.com/media/sounds/`, 
 - `soundpad.preview {index:1-based}` or `{id:slug}`
 - `soundpad.stop {}`
 - `soundpad.import {index:1-based, timeline?:bool}` or `{id:slug, timeline?:bool}`
-- `soundpad.inspect {}`
+- `soundpad.inspect {}` includes `previewIndex` (one-based) and `previewId` for the selected preview, both null when idle.
 
 ## Jarvis examples
 

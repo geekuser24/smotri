@@ -4180,3 +4180,16 @@
 	Restore offline media before analysis	Перед анализом восстановите связь с исходниками
 	Source changed. Analyze again.	Исходная секвенция изменилась. Повторите анализ.
 	Adjust short webcam	Задать рамку камеры для отрезка
+	Preview GIF	Предпросмотр GIF
+	Stop GIF preview	Остановить предпросмотр GIF
+	Copy a Netscape cookies file or a single Cookie header for this site.	Скопируйте текст cookies.txt в формате Netscape или строку Cookie для этого сайта.
+	Pasted cookies exceed 1 MB. Select a file in Settings.	Больше 1 МБ cookies. Выберите файл в настройках.
+	Enter the HTTPS link before pasting cookies.	Сначала вставьте ссылку с https://, затем добавьте cookies.
+	Cookies ready for this link only.	Cookies добавлены для этой ссылки.
+	Could not prepare cookies. Check the file format and permissions.	Не удалось загрузить cookies. Проверьте формат файла и доступ к нему.
+	Chromium	Chromium
+	Opera	Opera
+	Vivaldi	Vivaldi
+downloader.cookieSource	Edge	Edge
+downloader.cookieSource	Brave	Brave
+downloader.cookieSource	Chrome	Chrome

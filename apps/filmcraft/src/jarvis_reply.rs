@@ -109,7 +109,8 @@ pub(crate) fn play(samples: Vec<f32>, cancel: &Arc<AtomicBool>) -> Result<(), St
         _ => return Err("Unsupported speech output sample format".into()),
     }?;
     stream.play().map_err(|_| "Could not play Jarvis speech")?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // SoundPad previews can fill the full minute. Allow startup and the last device buffer.
+    let deadline = Instant::now() + Duration::from_secs(63);
     while !done.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -117,7 +118,7 @@ pub(crate) fn play(samples: Vec<f32>, cancel: &Arc<AtomicBool>) -> Result<(), St
     if failed.load(Ordering::Acquire) {
         return Err("Speech output device failed".into());
     }
-    if Instant::now() >= deadline {
+    if !cancel.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
         return Err("Speech playback timed out".into());
     }
     Ok(())

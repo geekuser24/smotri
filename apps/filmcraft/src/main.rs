@@ -332,6 +332,7 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
         app.hooks.clipboard_text = Some(Box::new(|| arboard::Clipboard::new().ok()?.get_text().ok()));
         #[cfg(target_os = "macos")]
         {
+            app.hooks.clipboard_change_count = Some(Box::new(|| objc2_app_kit::NSPasteboard::generalPasteboard().changeCount()));
             let ctx = cc.egui_ctx.clone();
             filmcraft_platform::document_open::set_waker(Arc::new(move || ctx.request_repaint()));
             app.hooks.next_document = Some(Box::new(filmcraft_platform::document_open::next_path));
@@ -378,19 +379,40 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
 
 /// Files copied in the file manager, else an image, on the system clipboard (Paste, #611).
 fn clipboard_media() -> Option<filmcraft_ui_egui::ClipboardMedia> {
-    let mut clipboard = arboard::Clipboard::new().ok()?;
+    use filmcraft_engine::paste_media::{MAX_PASTE_FILES, MAX_PASTE_PATH_BYTES, clipboard_rgba_len};
+    use filmcraft_ui_egui::ClipboardMedia;
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(e) => return Some(ClipboardMedia::Error(format!("Cannot open the clipboard: {e}"))),
+    };
     if let Ok(files) = clipboard.get().file_list()
         && !files.is_empty()
     {
-        return Some(filmcraft_ui_egui::ClipboardMedia::Files(files.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
+        if files.len() > MAX_PASTE_FILES {
+            return Some(ClipboardMedia::Error(format!("Paste up to {MAX_PASTE_FILES} files at a time")));
+        }
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let Ok(path) = file.into_os_string().into_string() else {
+                return Some(ClipboardMedia::Error("A clipboard file name is not valid Unicode".into()));
+            };
+            if path.len() > MAX_PASTE_PATH_BYTES {
+                return Some(ClipboardMedia::Error("A clipboard file path is too long".into()));
+            }
+            paths.push(path);
+        }
+        return Some(ClipboardMedia::Files(paths));
     }
     #[cfg(target_os = "macos")]
     if let Some(gif) = clipboard_gif() {
         return Some(gif);
     }
-    let image = clipboard.get_image().ok()?;
-    let size = image.width.checked_mul(image.height).and_then(|n| n.checked_mul(4));
-    if !size.is_some_and(|n| n > 0 && n <= 256 * 1024 * 1024 && n == image.bytes.len()) || image.width > 32768 || image.height > 32768 {
+    let image = match clipboard.get_image() {
+        Ok(image) => image,
+        Err(arboard::Error::ContentNotAvailable) => return None,
+        Err(e) => return Some(ClipboardMedia::Error(format!("Cannot read clipboard image: {e}"))),
+    };
+    if clipboard_rgba_len(image.width, image.height) != Some(image.bytes.len()) {
         return Some(filmcraft_ui_egui::ClipboardMedia::Error("Clipboard image is too large or malformed".into()));
     }
     Some(filmcraft_ui_egui::ClipboardMedia::Image { width: image.width, height: image.height, rgba: image.bytes.into_owned() })
@@ -407,7 +429,7 @@ fn read_clipboard_gif(board: &objc2_app_kit::NSPasteboard) -> Option<filmcraft_u
     use objc2_foundation::NSString;
     for format in ["com.compuserve.gif", "image/gif"] {
         if let Some(data) = board.dataForType(&NSString::from_str(format)) {
-            if data.length() > 64 * 1024 * 1024 {
+            if data.length() > filmcraft_engine::paste_media::MAX_GIF_BYTES {
                 return Some(filmcraft_ui_egui::ClipboardMedia::Error("Clipboard GIF exceeds 64 MB".into()));
             }
             return Some(filmcraft_ui_egui::ClipboardMedia::Gif(data.to_vec()));

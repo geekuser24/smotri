@@ -18,12 +18,28 @@ prevents automatic import; the completed file remains available for manual impor
 Timeline placement creates new video/audio tracks without overwriting existing clips,
 and uses the editor's normal linked-clip placement and Undo.
 
-Choose Chrome, Edge, Firefox, Safari or Brave to read the current browser session on
-each request, or select a Netscape cookies file. No Google password is collected.
-The sign-in button opens YouTube login in the system browser; select that same
-browser in settings afterward. macOS can require Keychain or browser-data permission.
-Cookies are never sent to the reference Telegram server, embedded into projects or
-included in application packages. Websites can expire cookies, block requests, or
+## Cookies for your own media
+
+Paste a link first. **From browser…** chooses Chrome, Safari (macOS), Firefox,
+Edge, Brave, Chromium, Opera or Vivaldi for this link. Check the link or start
+the download to read that browser's session using yt-dlp. The editor does not
+read browser data on startup. macOS can request permission during the operation.
+**?** expands instructions. **Disable for this link** overrides saved defaults.
+
+For an HTTPS link, **Paste cookies** reads the clipboard on click. Copy either a
+single Cookie header or text from a Netscape cookies file (up to 1 MB). The
+editor keeps only matching file entries. Header pairs apply to the exact host
+over HTTPS. The panel displays the mode without showing cookie values. Changing
+the link, closing the panel, disabling access or finishing a download clears
+the pasted data. A running job keeps its own copy until it finishes. Clearing
+the panel does not clear the system clipboard.
+
+Choose a default browser or a Netscape file under Settings → Downloader. The
+worker gives yt-dlp a temporary copy of a selected file so the original stays
+unchanged. Never share cookies or add them to a project. No login password is
+requested by the application.
+
+Websites can expire cookies, block requests, or
 require an updated extractor. There is no guarantee for every URL. DRM, playlists
 and ongoing live streams are not supported. Age-restricted media can work when the
 site permits access with the selected authenticated session.
@@ -70,6 +86,9 @@ Commands: `downloader.probe {url}`, `downloader.download {quality}`, `downloader
 `app.settings.downloader` and `window.panel.Downloader` open the corresponding UI.
 Widget IDs: `downloader.url`, `.probe`, `.quality`, `.start`, `.cancel`, `.settings`,
 `.import`, `.timeline`, `.reveal`, `.pickFolder`, `.pickCookies`, `.signIn`.
+Quick settings use `downloader.cookieHelp`, `.browser`, `.browser.<id>`, `.pasteCookies`,
+`.clearCookies`, `.defaultCookies` and `.quality.audio`. The control channel cannot
+supply raw cookie values as command parameters.
 Preferences use the `downloader.*` namespace and the normal OK/Cancel persistence.
 
 No shell is used. Arguments are separate, input URLs are HTTP(S), inherited yt-dlp

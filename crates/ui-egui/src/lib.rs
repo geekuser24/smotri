@@ -186,6 +186,9 @@ pub struct HostHooks {
     /// Files or an image on the system clipboard, for Paste in the Timeline and the Project panel
     /// (#611). Without it Paste only pastes clips copied in Smotri.
     pub clipboard_media: Option<Box<dyn FnMut() -> Option<ClipboardMedia>>>,
+    /// Native clipboard revision. Copy/Cut can remember the previous contents without
+    /// fetching and decoding a potentially large image.
+    pub clipboard_change_count: Option<Box<dyn Fn() -> isize>>,
 }
 
 /// What [`HostHooks::clipboard_media`] found on the system clipboard.
@@ -1629,8 +1632,10 @@ impl FilmcraftApp {
             // swallowing the next file/image paste on the timeline.
             ctx.input(|i| {
                 for event in &i.events {
-                    if let egui::Event::Key { key: egui::Key::V, pressed, .. } = event {
-                        self.v_down = *pressed;
+                    match event {
+                        egui::Event::Key { key: egui::Key::V, pressed, .. } => self.v_down = *pressed,
+                        egui::Event::Paste(_) if i.modifiers.command => self.v_down = true,
+                        _ => {}
                     }
                 }
             });
@@ -1675,7 +1680,9 @@ impl FilmcraftApp {
             for e in &i.events {
                 match e {
                     egui::Event::Key { key: egui::Key::V, pressed, modifiers: m, .. } => {
-                        if !pressed && !self.v_down {
+                        // Losing focus can drop a plain V press. A lone, unmodified V
+                        // release must never read the clipboard or import anything.
+                        if !pressed && !self.v_down && (m.command || m.ctrl || m.mac_cmd) {
                             swallowed = Some(*m);
                         }
                         self.v_down = *pressed;

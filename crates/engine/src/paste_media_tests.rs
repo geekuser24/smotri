@@ -171,3 +171,92 @@ fn pasted_images_are_saved_next_to_the_project() {
     assert!(s.project.items.values().any(|i| i.name == "Pasted Image 2.png"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn broken_batch_preserves_project_selection_and_redo() {
+    let dir = tmp_dir("paste-media-invalid");
+    let mut s = demo();
+    let png = write_png(&dir.join("valid.png"));
+    s.execute("file.newBin", json!({"name":"Can redo"})).unwrap();
+    s.undo().unwrap();
+    s.saved_revision = s.revision;
+    let before = s.project.to_json();
+    let selected = s.state.selection.clone();
+    let history = (s.history.undo.len(), s.history.redo.len());
+    for params in [
+        json!({"paths":[png, dir.join("missing.png")]}),
+        json!({"paths":[png, null]}),
+        json!({"paths":[png, ""]}),
+        json!({"paths":[png, "file\u{0}name.png"]}),
+        json!({"paths":[png], "bin": -1}),
+        json!({"paths":[png], "bin": u64::MAX}),
+        json!({"paths":[png], "place":"false"}),
+        json!({"paths":[png], "insert":1}),
+        json!({"paths":vec![&png; crate::paste_media::MAX_PASTE_FILES + 1]}),
+    ] {
+        assert!(s.execute("edit.pasteMedia", params).is_err());
+        assert_eq!(s.project.to_json(), before);
+        assert_eq!(s.state.selection, selected);
+        assert_eq!((s.history.undo.len(), s.history.redo.len()), history);
+        assert!(!s.is_dirty());
+    }
+    assert!(s.redo().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paste_ignores_numbered_neighbours_and_respects_short_undo_history() {
+    let dir = tmp_dir("paste-media-numbered");
+    let mut s = demo();
+    let first = write_png(&dir.join("Pasted Image 1.png"));
+    write_png(&dir.join("Pasted Image 2.png"));
+    s.prefs.media.import_image_sequences = true;
+    s.history.limit = 1;
+    let before = s.project.to_json();
+    let r = s.execute("edit.pasteMedia", json!({"paths":[first]})).unwrap();
+    let item = s.project.item(ItemId(r["items"][0].as_u64().unwrap())).unwrap();
+    assert_eq!(item.as_media().unwrap().info.kind, filmcraft_media::MediaKind::Still);
+    assert_eq!(s.undo().as_deref(), Some("Paste"));
+    assert_eq!(s.project.to_json(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pasted_image_skips_a_directory_with_the_same_name() {
+    let dir = tmp_dir("paste-media-collision");
+    let mut s = demo();
+    s.path = Some(dir.join("film.fcproj").to_string_lossy().into_owned());
+    let taken = dir.join("Pasted Image 1.png");
+    std::fs::create_dir(&taken).unwrap();
+    let bytes = std::fs::read(write_png(&dir.join("original.png"))).unwrap();
+    let file = crate::paste_media::save_pasted_image(&mut s, &bytes).unwrap();
+    assert_eq!(Path::new(&file), dir.join("Pasted Image 2.png"));
+    assert!(taken.is_dir());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_gif_dimensions_and_truncations_do_not_create_files() {
+    use crate::paste_media::{clipboard_rgba_len, save_pasted_gif};
+    let dir = tmp_dir("paste-media-unsafe-gif");
+    let mut s = demo();
+    s.path = Some(dir.join("film.fcproj").to_string_lossy().into_owned());
+    let mut valid = Vec::new();
+    image::codecs::gif::GifEncoder::new(&mut valid).encode(&[100, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+    assert_eq!(clipboard_rgba_len(usize::MAX, usize::MAX), None);
+    assert_eq!(clipboard_rgba_len(32_768, 32_768), None);
+    for len in 0..valid.len() {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_pasted_gif(&mut s, &valid[..len])));
+        assert!(r.unwrap().is_err(), "truncation at {len}");
+    }
+    for (offset, mask) in [(0, 1), (6, 1), (7, 128), (8, 1), (9, 128), (valid.len() - 1, 1)] {
+        let mut bad = valid.clone();
+        bad[offset] ^= mask;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_pasted_gif(&mut s, &bad)));
+        assert!(r.unwrap().is_err());
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let file = save_pasted_gif(&mut s, &valid).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), valid);
+    let _ = std::fs::remove_dir_all(&dir);
+}

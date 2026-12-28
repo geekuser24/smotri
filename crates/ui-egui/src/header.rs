@@ -54,17 +54,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         x += gw + 24.0;
     }
-    let mut left_end = x;
-    // In-window menus when there is no native menu bar.
-    if app.ui.show_menu_bar {
-        let menu_rect = Rect::from_min_max(pos2(x + 6.0, rect.min.y + 7.0), pos2(x + 520.0, rect.max.y - 7.0));
-        let mut mu = ui.new_child(egui::UiBuilder::new().max_rect(menu_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        mu.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        mu.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-        mu.style_mut().visuals.override_text_color = Some(t.text_dim);
-        crate::menus::menu_bar(app, &mut mu);
-        left_end = mu.min_rect().max.x;
-    }
     // Document title, centred
     let title = if app.session.is_dirty() { tlf!("{name} - Edited", name = app.session.project.name) } else { app.session.project.name.clone() };
     // Right cluster: icons at ~38 pt pitch, then workspace name in caps.
@@ -157,6 +146,29 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if resp.clicked() {
             let _ = crate::menus::invoke(app, ui.ctx(), "jarvis.toggle", serde_json::json!({}));
         }
+    }
+    // Measure against the real workspace and wake-name widths. When the menu
+    // titles would collide with Jarvis, put all nine menus behind one button.
+    let mut left_end = x;
+    if app.ui.show_menu_bar {
+        let start = x + 6.;
+        let room = (title_right - start).max(1.);
+        let menu_rect = Rect::from_min_size(pos2(start, rect.min.y + 7.), vec2(room, (rect.height() - 14.).max(1.)));
+        let mut mu = ui.new_child(egui::UiBuilder::new().max_rect(menu_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        mu.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        mu.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        mu.style_mut().visuals.override_text_color = Some(t.text_dim);
+        let needed = crate::menus::MENUS
+            .iter()
+            .map(|name| p.layout_no_wrap(app.ui.language.tr(name).to_owned(), Tokens::ui(crate::theme::MENU_TEXT_SIZE), t.text).size().x + 20.)
+            .sum::<f32>();
+        mu.set_max_width(needed.min(room));
+        if room < needed {
+            crate::menus::compact_menu(app, &mut mu);
+        } else {
+            crate::menus::menu_bar(app, &mut mu);
+        }
+        left_end = mu.min_rect().max.x;
     }
     // Localized menus and user titles can be wider than English. Use the actual gap.
     let left = left_end + 12.0;

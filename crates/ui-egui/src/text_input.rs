@@ -48,6 +48,10 @@ pub(crate) fn route(app: &mut crate::FilmcraftApp, ctx: &egui::Context, id: &str
         "edit.cut" => Some(Event::Cut),
         "edit.paste" => {
             app.v_down = true;
+            // A native shortcut and the window backend can deliver the same paste.
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_)))) {
+                return true;
+            }
             app.hooks.clipboard_text.as_mut().and_then(|f| f()).map(Event::Paste)
         }
         "edit.clear" | "edit.delete" => Some(key(Key::Delete, Modifiers::NONE)),

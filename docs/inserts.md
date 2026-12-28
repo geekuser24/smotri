@@ -12,11 +12,21 @@ serialized in project, preference or inspection JSON. Other desktop platforms su
 Search sends the user's exact query (1–50 characters) directly to GIPHY's Search API. It requests
 24 GIFs per page, uses `pg-13` rating, and selects Russian/English language hints from the query.
 The Sources checkbox includes/excludes GIPHY. No Tenor connection is advertised as functional.
-The panel displays static thumbnails, result titles, source links, and Powered By GIPHY attribution.
-Network requests and downloads run on guarded workers with finite timeouts/response sizes.
+The panel displays centered, aspect-preserving thumbnails, result titles, source links, and
+Powered By GIPHY attribution. Narrow docks stack the controls. Click a thumbnail with a play
+icon for an animated preview, click again to stop, or choose another thumbnail. This uses a small
+GIF rendition in memory. An unavailable preview does not prevent importing the original.
 
-Import downloads the original animated GIF (maximum 25 MiB), adds it through `file.import`, and
-opens it in the Source monitor. Drag the imported project item onto the timeline. Files are stored
+The desktop host decodes images away from the UI thread. Search and preview each have one worker
+and at most one waiting request. Editing the query or disabling GIPHY clears previous results and
+discards their pending replies. A new search can start before all thumbnails finish. Pagination
+uses the service's reported total when available. Previews are capped at 4 MiB compressed, 512
+pixels per side, 240 frames and 32 MiB decoded. Only the visible selected thumbnail schedules
+animation repaints. Previewing never writes to the project or the timeline.
+
+Import downloads the original animated GIF (maximum 25 MiB and 4096 pixels per side), checks
+its first frame and trailer, then calls `file.import` with image sequence detection disabled.
+It opens the imported item in the Source monitor. Automatic placement follows the preference below. Files are stored
 in an `Inserts` directory beside a saved project, or in FilmCraft's application data directory for
 an unsaved project. Undo removes the project import; it does not erase downloaded files. Changing
 the project during download rejects automatic import into the changed project.
@@ -24,10 +34,14 @@ the project during download rejects automatic import into the changed project.
 Control/automation:
 - `window.panel.Inserts`, `app.settings.inserts`
 - `inserts.search {query, offset?}`
+- `inserts.preview {id}` and `inserts.stop {}`
 - `inserts.import {id}` (only IDs in the current search results)
-- `inserts.inspect {}` (no credentials or credential-bearing API URLs)
+- `inserts.inspect {}` includes `busy` for the query, `thumbnailsPending`, `next`, `preview` for
+  the selected ID, `previewing` for a ready animation, and `canPreview` on each result.
+  Credentials and rendition URLs remain private.
 - `inserts.query`, `inserts.search`, `inserts.source.giphy`, `inserts.settings`,
-  `inserts.import.<id>`, `inserts.previous`, `inserts.next` widget IDs.
+  `inserts.preview.<id>`, `inserts.stop`, `inserts.import.<id>`, `inserts.source.<id>`,
+  `inserts.previous`, `inserts.next` widget IDs.
 
 GIPHY API documentation: https://developers.giphy.com/docs/api/
 Downloaded user media and QA screenshots stay outside version control; no GIPHY assets are

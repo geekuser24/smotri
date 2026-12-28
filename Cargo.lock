@@ -1739,6 +1739,7 @@ dependencies = [
  "sha2",
  "subtle",
  "sys-locale",
+ "tempfile",
  "tungstenite",
  "ureq",
  "winit",

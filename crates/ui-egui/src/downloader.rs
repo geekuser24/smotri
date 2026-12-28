@@ -1,11 +1,15 @@
 //! Docked downloader; external processes and credentials stay in the native host.
 use crate::{FilmcraftApp, dock::PanelKind, i18n};
 use filmcraft_engine::settings::DownloaderPrefs;
-use filmcraft_project::{ItemId, Project};
+use filmcraft_project::{ItemId, ItemKind, MediaRef, Project};
 use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
+
+mod access;
+mod panel;
+pub use panel::{settings_help, show};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MediaInfo {
@@ -21,8 +25,8 @@ pub enum Event {
     Finished(Result<PathBuf, String>),
 }
 pub trait Host {
-    fn probe(&mut self, url: String, prefs: DownloaderPrefs) -> Result<(), String>;
-    fn download(&mut self, url: String, quality: String, folder: PathBuf, prefs: DownloaderPrefs) -> Result<(), String>;
+    fn probe(&mut self, url: String, prefs: DownloaderPrefs, cookies: Option<Arc<str>>) -> Result<(), String>;
+    fn download(&mut self, url: String, quality: String, folder: PathBuf, prefs: DownloaderPrefs, cookies: Option<Arc<str>>) -> Result<(), String>;
     fn cancel(&mut self);
     fn poll(&mut self) -> Option<Event>;
 }
@@ -31,13 +35,16 @@ pub struct Downloader {
     pub host: Option<Box<dyn Host>>,
     pub url: String,
     busy: bool,
+    access: Option<access::Access>,
+    help: bool,
+    cancelling: bool,
     status: String,
     progress: f32,
     info: Option<MediaInfo>,
     checked_url: String,
     quality: String,
     last_file: Option<PathBuf>,
-    imported: Option<(Arc<Project>, ItemId)>,
+    imported: Option<ItemId>,
     context: Option<Arc<Project>>,
     placement: Option<(ItemId, Tick)>,
     import_after: bool,
@@ -48,13 +55,14 @@ impl Downloader {
     }
 }
 pub fn valid_url(url: &str) -> bool {
-    url.len() <= 8192
-        && !url.chars().any(char::is_control)
-        && (url.starts_with("https://") || url.starts_with("http://"))
-        && url.split_once("://").is_some_and(|(_, tail)| !tail.is_empty() && !tail.contains(' ') && !tail.split('/').next().unwrap_or_default().contains('@'))
+    access::host(url).is_some()
 }
 pub fn valid_quality(q: &str) -> bool {
-    matches!(q, "best" | "audio") || q.parse::<u32>().is_ok_and(|n| (1..=8640).contains(&n))
+    matches!(q, "best" | "audio")
+        || (q.len() <= 4
+            && !q.starts_with('0')
+            && q.bytes().all(|b| b.is_ascii_digit())
+            && q.parse::<u32>().is_ok_and(|n| (2..=8640).contains(&n) && n % 2 == 0))
 }
 fn folder(app: &FilmcraftApp) -> Result<PathBuf, String> {
     let prefs = &app.session.prefs.downloader;
@@ -72,6 +80,10 @@ pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, Stri
     match id {
         "downloader.inspect" => Ok(app.downloader.inspect()),
         "downloader.cancel" => {
+            if !app.downloader.busy || app.downloader.cancelling {
+                return Ok(Value::Null);
+            }
+            app.downloader.cancelling = true;
             if let Some(host) = app.downloader.host.as_mut() {
                 host.cancel();
             }
@@ -82,12 +94,12 @@ pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, Stri
             if app.downloader.busy {
                 return Err(i18n::t("A download is already running").into());
             }
-            let url = p.get("url").and_then(Value::as_str).unwrap_or(&app.downloader.url).trim().to_string();
+            let url = p.get("url").map(|v| v.as_str().ok_or("Invalid URL")).transpose()?.unwrap_or(&app.downloader.url).trim().to_string();
             if !valid_url(&url) {
                 return Err(i18n::t("Enter an HTTP or HTTPS video link").into());
             }
-            let prefs = app.session.prefs.downloader.clone();
-            app.downloader.url = url.clone();
+            app.downloader.change_link(url.clone());
+            let (prefs, cookies) = app.downloader.request(app.session.prefs.downloader.clone());
             app.downloader.checked_url = url;
             app.downloader.info = None;
             app.downloader.progress = 0.0;
@@ -95,7 +107,7 @@ pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, Stri
             if !prefs.ask_quality {
                 return start_download(app, prefs.quality);
             }
-            app.downloader.host.as_mut().ok_or("Downloader requires the desktop app")?.probe(app.downloader.checked_url.clone(), prefs)?;
+            app.downloader.host.as_mut().ok_or("Downloader requires the desktop app")?.probe(app.downloader.checked_url.clone(), prefs, cookies)?;
             app.downloader.busy = true;
             app.downloader.status = i18n::t("Checking available formats…").into();
             Ok(Value::Null)
@@ -108,14 +120,17 @@ pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, Stri
             if app.downloader.url.trim() != app.downloader.checked_url {
                 return Err(i18n::t("The link changed. Check it again.").into());
             }
-            let quality = p.get("quality").and_then(Value::as_str).unwrap_or(&app.downloader.quality).to_string();
+            let quality = p.get("quality").map(|v| v.as_str().ok_or("Invalid quality")).transpose()?.unwrap_or(&app.downloader.quality).to_string();
             if !valid_quality(&quality) || (quality == "audio" && !info.audio) || (quality != "audio" && !info.video) {
                 return Err(i18n::t("This quality is not available").into());
             }
             start_download(app, quality)
         }
         "downloader.import" => {
-            let at = if p.get("timeline").and_then(Value::as_bool).unwrap_or(false) {
+            if app.downloader.busy {
+                return Err(i18n::t("A download is already running").into());
+            }
+            let at = if p.get("timeline").map(|v| v.as_bool().ok_or("Invalid timeline option")).transpose()?.unwrap_or(false) {
                 Some((app.session.state.active_sequence.ok_or("Open a timeline first")?, app.session.playhead()))
             } else {
                 None
@@ -132,13 +147,17 @@ pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, Stri
     }
 }
 fn start_download(app: &mut FilmcraftApp, quality: String) -> Result<Value, String> {
-    let prefs = app.session.prefs.downloader.clone();
+    let (prefs, cookies) = app.downloader.request(app.session.prefs.downloader.clone());
+    if !valid_quality(&quality) {
+        return Err(i18n::t("This quality is not available").into());
+    }
     let dest = folder(app)?;
     app.downloader.host.as_mut().ok_or("Downloader requires the desktop app")?.download(
         app.downloader.checked_url.clone(),
         quality.clone(),
         dest,
         prefs.clone(),
+        cookies,
     )?;
     app.downloader.context = Some(app.session.project.clone());
     app.downloader.placement = if prefs.add_to_timeline { app.session.state.active_sequence.map(|id| (id, app.session.playhead())) } else { None };
@@ -151,18 +170,24 @@ fn start_download(app: &mut FilmcraftApp, quality: String) -> Result<Value, Stri
 }
 fn import(app: &mut FilmcraftApp, at: Option<(ItemId, Tick)>) -> Result<(), String> {
     let path = app.downloader.last_file.clone().ok_or("No completed download")?;
-    let item = if let Some((project, item)) = &app.downloader.imported
-        && Arc::ptr_eq(project, &app.session.project)
-        && app.session.project.item(*item).is_some()
+    // Edits replace the project's Arc. Re-check the actual media reference instead
+    // of retaining an entire old project or trusting IDs across undo or project switches.
+    let item = if let Some(item) = app.downloader.imported
+        && let Some(entry) = app.session.project.item(item)
+        && let ItemKind::Media(clip) = &entry.kind
+        && let MediaRef::File { path: source } = &clip.media
+        && !clip.offline
+        && std::path::Path::new(source) == path
     {
-        *item
+        item
     } else {
         let result = app.session.execute("file.import", json!({"paths":[path]})).map_err(|e| e.to_string())?;
         result.get("items").and_then(Value::as_array).and_then(|v| v.first()).and_then(Value::as_u64).map(ItemId).ok_or("Import returned no media")?
     };
+    app.stop_source();
     app.session.execute("source.open", json!({"item":item.0})).map_err(|e| e.to_string())?;
     app.show_panel(PanelKind::Source);
-    app.downloader.imported = Some((app.session.project.clone(), item));
+    app.downloader.imported = Some(item);
     if let Some((sequence, time)) = at {
         if app.session.state.active_sequence != Some(sequence) {
             return Err(i18n::t("Imported into Project only: the active timeline changed.").into());
@@ -171,22 +196,50 @@ fn import(app: &mut FilmcraftApp, at: Option<(ItemId, Tick)>) -> Result<(), Stri
         app.session
             .execute("timeline.place", json!({"item":item.0,"time":time.0,"video":video,"audio":audio,"track":"new","audioTrack":"new"}))
             .map_err(|e| e.to_string())?;
-        app.downloader.imported = Some((app.session.project.clone(), item));
     }
     app.downloader.status = i18n::t("Download imported").into();
     Ok(())
 }
 pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    // Switching tabs is fine. Closing the panel discards any temporary access,
+    // including the result of a pending probe. The worker owns its own copy.
+    if app.downloader.access.is_some()
+        && !app.ui.dock.contains(PanelKind::Downloader)
+        && !app.ui.floating.iter().any(|g| g.panels.contains(&PanelKind::Downloader))
+    {
+        app.downloader.access = None;
+        app.downloader.drop_check();
+    }
     for _ in 0..32 {
         let Some(event) = app.downloader.host.as_mut().and_then(|h| h.poll()) else { break };
+        ctx.request_repaint();
+        let event = if app.downloader.cancelling {
+            match event {
+                Event::Progress(..) => continue,
+                Event::Info(_) => Event::Info(Err(i18n::t("Download cancelled").into())),
+                // A download may already have reached the file system, but never
+                // edit the project after the user requested cancellation.
+                Event::Finished(result) => {
+                    app.downloader.import_after = false;
+                    Event::Finished(result)
+                }
+            }
+        } else {
+            event
+        };
+        if !matches!(event, Event::Progress(..)) {
+            app.downloader.cancelling = false;
+        }
         match event {
             Event::Info(result) => {
                 app.downloader.busy = false;
+                if app.downloader.checked_url != app.downloader.url.trim() {
+                    app.downloader.drop_check();
+                    continue;
+                }
                 match result {
                     Ok(info) => {
-                        if !info.video && info.audio {
-                            app.downloader.quality = "audio".into();
-                        }
+                        app.downloader.quality = available_quality(&info, &app.downloader.quality);
                         app.downloader.info = Some(info);
                         app.downloader.status = i18n::t("Choose quality, then download").into();
                     }
@@ -219,6 +272,10 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     }
                     Err(e) => app.downloader.status = e,
                 }
+                if matches!(app.downloader.access, Some(access::Access::Pasted(_))) && app.downloader.progress >= 1. {
+                    app.downloader.access = Some(access::Access::Off);
+                    app.downloader.info = None;
+                }
                 app.downloader.context = None;
                 app.downloader.placement = None;
                 app.status(app.downloader.status.clone());
@@ -229,127 +286,16 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
-pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect) {
-    let mut action = None;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let r = ui.add_enabled(
-                !app.downloader.busy,
-                egui::TextEdit::singleline(&mut app.downloader.url)
-                    .hint_text(i18n::t("Paste a video link…"))
-                    .desired_width(ui.available_width())
-                    .char_limit(8192),
-            );
-            app.auto.add("downloader.url", r.rect, "Video URL");
-            ui.horizontal_wrapped(|ui| {
-                let r = ui.add_enabled(!app.downloader.busy, egui::Button::new(i18n::t("Download")));
-                app.auto.add("downloader.probe", r.rect, "Download");
-                if r.clicked() {
-                    action = Some(("downloader.probe", json!({})));
-                }
-                let r = ui.add_enabled(app.downloader.busy, egui::Button::new(i18n::t("Cancel")));
-                app.auto.add("downloader.cancel", r.rect, "Cancel download");
-                if r.clicked() {
-                    action = Some(("downloader.cancel", json!({})));
-                }
-                let r = ui.button(i18n::t("Settings"));
-                app.auto.add("downloader.settings", r.rect, "Downloader settings");
-                if r.clicked() {
-                    let _ = crate::panels::settings::open(app, "downloader");
-                }
-            });
-            if let Some(info) = app.downloader.info.as_ref() {
-                ui.label(&info.title);
-                ui.horizontal_wrapped(|ui| {
-                    let r = egui::ComboBox::from_id_salt("downloader.quality")
-                        .selected_text(quality_label(&app.downloader.quality))
-                        .show_ui(ui, |ui| {
-                            if info.video {
-                                ui.selectable_value(&mut app.downloader.quality, "best".into(), i18n::t("Best available"));
-                                for h in &info.heights {
-                                    ui.selectable_value(&mut app.downloader.quality, h.to_string(), format!("{h}p"));
-                                }
-                            }
-                            if info.audio {
-                                ui.selectable_value(&mut app.downloader.quality, "audio".into(), i18n::t("Audio only (WAV)"));
-                            }
-                        })
-                        .response;
-                    app.auto.add("downloader.quality", r.rect, "Download quality");
-                    let r = ui.add_enabled(!app.downloader.busy, egui::Button::new(i18n::t("Download selected quality")));
-                    app.auto.add("downloader.start", r.rect, "Download selected quality");
-                    if r.clicked() {
-                        action = Some(("downloader.download", json!({})));
-                    }
-                });
-            }
-            if app.downloader.busy {
-                ui.add(egui::ProgressBar::new(app.downloader.progress).show_percentage().animate(true));
-            }
-            ui.label(&app.downloader.status);
-            if let Some(path) = &app.downloader.last_file {
-                ui.label(path.to_string_lossy());
-            }
-            ui.horizontal_wrapped(|ui| {
-                for (id, label, params) in [
-                    ("downloader.import", "Import into Project", json!({})),
-                    ("downloader.timeline", "Add to timeline", json!({"timeline":true})),
-                    ("downloader.reveal", "Show in folder", json!({})),
-                ] {
-                    let r = ui.add_enabled(app.downloader.last_file.is_some() && !app.downloader.busy, egui::Button::new(i18n::t(label)));
-                    app.auto.add(id, r.rect, label);
-                    if r.clicked() {
-                        action = Some((if id == "downloader.timeline" { "downloader.import" } else { id }, params));
-                    }
-                }
-            });
-            ui.separator();
-            ui.label(i18n::t("Downloads are prepared as MP4 (H.264/AAC) or WAV for editing."));
-            ui.label(i18n::t("For sign-in or age-restricted media, choose your signed-in browser in Settings → Downloader."));
-        });
-    });
-    if let Some((id, p)) = action
-        && let Err(e) = command(app, id, p)
-    {
-        app.downloader.status = e;
+fn available_quality(info: &MediaInfo, preferred: &str) -> String {
+    if info.audio && (!info.video || preferred == "audio") {
+        return "audio".into();
     }
-}
-pub fn settings_help(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
-    ui.horizontal_wrapped(|ui| {
-        for (id, label, cookie) in [("downloader.pickFolder", "Choose folder…", false), ("downloader.pickCookies", "Choose cookies file…", true)] {
-            let r = ui.button(i18n::t(label));
-            app.auto.add(id, r.rect, label);
-            if r.clicked() {
-                let dialog = if cookie {
-                    crate::native_dialogs::FileDialog::open_file("Netscape cookies", &["txt"])
-                } else {
-                    crate::native_dialogs::FileDialog::Folder { at: None }
-                };
-                app.pick_ui(dialog, move |app, paths| {
-                    if let Some(path) = paths.first()
-                        && let Some(draft) = app.ui.settings.as_mut()
-                    {
-                        if let Some(slot) = draft.values.pointer_mut(if cookie { "/downloader/cookieFile" } else { "/downloader/folder" }) {
-                            *slot = json!(path);
-                        }
-                        if let Some(slot) = draft.values.pointer_mut(if cookie { "/downloader/cookieSource" } else { "/downloader/besideProject" }) {
-                            *slot = if cookie { json!("file") } else { json!(false) };
-                        }
-                    }
-                });
-            }
-        }
-        let r = ui.button(i18n::t("Sign in to YouTube in browser"));
-        app.auto.add("downloader.signIn", r.rect, "Sign in to YouTube in browser");
-        if r.clicked() {
-            crate::links::open(app, ui.ctx(), "https://accounts.google.com/ServiceLogin?service=youtube");
-        }
-    });
-    ui.label(i18n::t(
-        "Sign in using your browser, then select that browser above. Smotri does not ask for your password. Cookies are read again for each request.",
-    ));
-    ui.label(i18n::t("Until the project is saved, downloads use the chosen folder or Smotri's Downloads folder."));
-    ui.label(i18n::t("Bundled tools: yt-dlp, FFmpeg and Deno. No separate installation is needed."));
+    if let Ok(limit) = preferred.parse::<u32>()
+        && let Some(n) = info.heights.iter().copied().filter(|n| *n <= limit).max()
+    {
+        return n.to_string();
+    }
+    "best".into()
 }
 
 fn quality_label(q: &str) -> String {
@@ -366,10 +312,10 @@ mod tests {
     fn automatic_quality_starts_without_waiting_for_a_ui_frame() {
         struct FakeHost;
         impl Host for FakeHost {
-            fn probe(&mut self, _: String, _: DownloaderPrefs) -> Result<(), String> {
+            fn probe(&mut self, _: String, _: DownloaderPrefs, _: Option<Arc<str>>) -> Result<(), String> {
                 Err("automatic mode must not queue a probe".into())
             }
-            fn download(&mut self, _: String, quality: String, _: PathBuf, _: DownloaderPrefs) -> Result<(), String> {
+            fn download(&mut self, _: String, quality: String, _: PathBuf, _: DownloaderPrefs, _: Option<Arc<str>>) -> Result<(), String> {
                 assert_eq!(quality, "audio");
                 Ok(())
             }
@@ -387,12 +333,33 @@ mod tests {
         assert!(app.downloader.info.is_none());
     }
     #[test]
+    fn quality_never_shows_a_video_or_audio_option_missing_in_the_response() {
+        let mut info = MediaInfo { title: "Demo".into(), heights: vec![2160, 720, 360], video: true, audio: false, duration: None };
+        assert_eq!(available_quality(&info, "1080"), "720");
+        assert_eq!(available_quality(&info, "audio"), "best");
+        info.audio = true;
+        info.video = false;
+        assert_eq!(available_quality(&info, "1080"), "audio");
+    }
+    #[test]
     fn hostile_links_and_qualities() {
-        for u in ["file:///etc/passwd", "--exec=hello", "https://user:secret@example.org", "https://a\n--exec=x", ""] {
+        for u in [
+            "file:///etc/passwd",
+            "--exec=hello",
+            "https://user:secret@example.org",
+            "https://a\n--exec=x",
+            "https:///empty",
+            "http://?watch",
+            "http://a:0",
+            "https://bad\\@abc",
+            "http://.host",
+            "https://site:90000",
+            "",
+        ] {
             assert!(!valid_url(u));
         }
         assert!(valid_url("https://www.youtube.com/watch?v=abc&x=1"));
-        for q in ["0", "-1", "99999999999999", "1080;echo x"] {
+        for q in ["0", "-1", "361", "99999999999999", "1080;echo x"] {
             assert!(!valid_quality(q));
         }
         for q in ["audio", "best", "1080"] {

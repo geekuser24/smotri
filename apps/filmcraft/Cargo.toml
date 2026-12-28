@@ -21,6 +21,8 @@ neural-voices = ["filmcraft-engine/neural-voices"]
 filmcraft-engine = { workspace = true }
 filmcraft-speech = { workspace = true }
 sha2 = "0.10"
+# Private short-lived cookie jars, never beside the project.
+tempfile = "3.27"
 filmcraft-media = { workspace = true }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 filmcraft-export = { workspace = true }

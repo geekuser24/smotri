@@ -1381,8 +1381,11 @@ fn build() -> Vec<CommandSpec> {
             let mut image_sequences = Vec::new();
             // Image Sequence: each path is the first frame of a numbered still sequence. With
             // Settings ▸ Media ▸ Import image sequences on, a single numbered still is detected.
-            let as_sequence = p.get("imageSequence").and_then(Value::as_bool).unwrap_or(false);
-            let detect = !as_sequence && s.prefs.media.import_image_sequences && paths.len() == 1;
+            // An explicit false requests just these files (e.g. clipboard images). Only
+            // an omitted option may pull neighbouring frames into the project automatically.
+            let sequence = p.get("imageSequence").and_then(Value::as_bool);
+            let as_sequence = sequence == Some(true);
+            let detect = sequence.is_none() && s.prefs.media.import_image_sequences && paths.len() == 1;
             for path in paths {
                 if as_sequence || (detect && detect_image_sequence(s, &path)) {
                     match import_image_sequence(s, &path, bin) {

@@ -438,13 +438,13 @@ fn combo(app: &mut FilmcraftApp, ui: &mut Ui, key: &str, current: &str, opts: &[
     let mut items: Vec<(String, Rect, String)> = Vec::new();
     // the current choice is cut to the box's width (the open list shows it whole)
     let r = egui::ComboBox::from_id_salt(("settings", key))
-        .selected_text(RichText::new(crate::i18n::t(&shown)).size(12.5))
+        .selected_text(RichText::new(crate::i18n::tr_ctx(key, &shown)).size(12.5))
         .width(width.min(ui.available_width()))
         .truncate()
         .height(480.0)
         .show_ui(ui, |ui| {
             for (v, l) in opts {
-                let r = ui.selectable_label(v == current, crate::i18n::t(l));
+                let r = ui.selectable_label(v == current, crate::i18n::tr_ctx(key, l));
                 items.push((format!("settings.{key}.{v}"), r.rect, l.clone()));
                 if r.clicked() {
                     chosen = Some(v.clone());
@@ -903,10 +903,14 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
     let t = app.tokens;
     let mut close = false;
     let mut apply = false;
+    // Keep the title and action bar on screen even at the 900 x 560 desktop minimum.
+    let available = ctx.content_rect().size();
+    let width = (available.x - 20.).clamp(480., W);
+    let body_height = (available.y - 132.).clamp(100., BODY_H);
     let resp = egui::Modal::new(egui::Id::new("settings-modal")).frame(modal_frame(&t)).show(ctx, |ui| {
-        ui.set_width(W);
+        ui.set_width(width);
         // title bar (Premiere keeps "Preferences" as the window title)
-        let (bar, _) = ui.allocate_exact_size(vec2(W, 30.0), Sense::hover());
+        let (bar, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
         ui.painter().rect_filled(bar, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, t.header_bg);
         ui.painter().text(bar.center(), Align2::CENTER_CENTER, tl!("Preferences"), Tokens::semibold(13.0), t.text_dim);
         app.auto.add("settings.window", bar, "Preferences");
@@ -914,39 +918,51 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
         ui.horizontal_top(|ui| {
             ui.add_space(20.0);
             // category list
-            let (list, _) = ui.allocate_exact_size(vec2(LIST_W, BODY_H), Sense::hover());
+            let (list, _) = ui.allocate_exact_size(vec2(LIST_W, body_height), Sense::hover());
             ui.painter().rect(list, 2.0, t.field_bg, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
-            for (i, c) in settings::categories().iter().enumerate() {
-                let row = Rect::from_min_size(list.min + vec2(1.0, 1.0 + i as f32 * ROW_H), vec2(LIST_W - 2.0, ROW_H));
-                let r = ui.interact(row, egui::Id::new(("settings-cat", c.id)), Sense::click());
-                let sel = d.page == c.id;
-                if sel {
-                    ui.painter().rect_filled(row, 0.0, t.row_alt);
-                } else if r.hovered() {
-                    ui.painter().rect_filled(row, 0.0, t.hover.gamma_multiply(0.6));
+            let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(Layout::top_down(Align::Min)));
+            list_ui.shrink_clip_rect(list);
+            egui::ScrollArea::vertical().id_salt("settings-categories").auto_shrink([false, false]).show(&mut list_ui, |ui| {
+                let categories = settings::categories();
+                let origin = ui.cursor().min;
+                let col = ui.available_width().min(LIST_W);
+                ui.allocate_space(vec2(col, categories.len() as f32 * ROW_H + 2.));
+                for (i, c) in categories.iter().enumerate() {
+                    let row = Rect::from_min_size(origin + vec2(1.0, 1.0 + i as f32 * ROW_H), vec2(col - 2.0, ROW_H));
+                    let visible = row.intersect(list);
+                    if visible.height() < 1. {
+                        continue;
+                    }
+                    let r = ui.interact(row, egui::Id::new(("settings-cat", c.id)), Sense::click());
+                    let sel = d.page == c.id;
+                    if sel {
+                        ui.painter().rect_filled(row, 0.0, t.row_alt);
+                    } else if r.hovered() {
+                        ui.painter().rect_filled(row, 0.0, t.hover.gamma_multiply(0.6));
+                    }
+                    // a name too long for the list ends in "…" and shows whole in a tooltip
+                    let title = crate::i18n::t(c.title);
+                    let color = if sel { t.text } else { t.text_dim };
+                    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), Tokens::ui(12.5), color);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() - 16.0);
+                    let galley = ui.painter().layout_job(job);
+                    let elided = galley.elided;
+                    ui.painter().galley(row.left_center() + vec2(8.0, -galley.size().y / 2.0), galley, color);
+                    let r = if elided { r.on_hover_text(title) } else { r };
+                    app.auto.add(&format!("settings.category.{}", c.id), visible, c.title);
+                    if r.clicked() {
+                        d.page = c.id.into();
+                        d.message.clear();
+                    }
                 }
-                // a name too long for the list ends in "…" and shows whole in a tooltip
-                let title = crate::i18n::t(c.title);
-                let color = if sel { t.text } else { t.text_dim };
-                let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), Tokens::ui(12.5), color);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() - 16.0);
-                let galley = ui.painter().layout_job(job);
-                let elided = galley.elided;
-                ui.painter().galley(row.left_center() + vec2(8.0, -galley.size().y / 2.0), galley, color);
-                let r = if elided { r.on_hover_text(title) } else { r };
-                app.auto.add(&format!("settings.category.{}", c.id), row, c.title);
-                if r.clicked() {
-                    d.page = c.id.into();
-                    d.message.clear();
-                }
-            }
+            });
             ui.add_space(20.0);
             // the page
             let Some(cat) = settings::category(&d.page) else { return };
             ui.vertical(|ui| {
-                ui.set_width(W - LIST_W - 60.0);
-                ui.set_height(BODY_H);
-                let page = egui::ScrollArea::vertical().id_salt(("settings-page", cat.id)).auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
+                ui.set_width(width - LIST_W - 60.0);
+                ui.set_height(body_height);
+                let page = egui::ScrollArea::vertical().id_salt(("settings-page", cat.id)).auto_shrink([false, false]).max_height(body_height).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     if cat.id == "jarvis" {
                         crate::jarvis::settings_page(app, ui, &mut d.values);
@@ -983,8 +999,13 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 d.values[&d.page] = filmcraft_engine::autosave::Preferences::default().to_value()[&d.page].clone();
             } else if reset && d.page == "inserts" {
                 app.inserts.clear_key_draft();
+                let defaults = filmcraft_engine::autosave::Preferences::default().to_value();
+                for page in ["inserts", "clipboard"] {
+                    d.values[page] = defaults[page].clone();
+                }
+            } else if reset && d.page == "soundpad" {
                 app.soundpad.key.clear();
-                app.shorts.key.clear();
+                d.values["soundpad"] = filmcraft_engine::autosave::Preferences::default().to_value()["soundpad"].clone();
             } else if reset {
                 // this category back to its defaults (OK applies it)
                 let defaults = filmcraft_engine::autosave::Preferences::default().to_value();
