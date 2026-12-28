@@ -32,6 +32,7 @@ pub const PREFS_VERSION: u32 = 2;
 pub const TRANSCRIPTION_PROVIDERS: &[(&str, &str)] =
     &[("auto", "Automatic · ElevenLabs or local"), ("eleven", "ElevenLabs · Scribe v2"), ("local", "Local · Whisper"), ("whisper", "OpenAI · Whisper 1")];
 
+pub const INTERPRETERS: &[(&str, &str)] = &[("openai", "OpenAI"), ("gemini", "Google Gemini"), ("grok", "xAI · Grok")];
 pub const VOICE_PROVIDERS: &[(&str, &str)] = &[
     ("auto", "Automatic · ElevenLabs or local"),
     ("eleven", "ElevenLabs · Scribe v2 Realtime"),
@@ -50,10 +51,11 @@ pub struct JarvisPrefs {
     pub wake_name: String,
     pub verify_chains: bool,
     pub interpret: bool,
+    pub interpreter: String,
 }
 impl Default for JarvisPrefs {
     fn default() -> Self {
-        Self { enabled: true, provider: "auto".into(), wake_name: String::new(), verify_chains: false, interpret: false }
+        Self { enabled: true, provider: "auto".into(), wake_name: String::new(), verify_chains: false, interpret: false, interpreter: "openai".into() }
     }
 }
 
@@ -1192,7 +1194,8 @@ static CATEGORIES: &[Category] = &[
             f("jarvis.provider", "Speech recognition", Kind::Choice(VOICE_PROVIDERS), true),
             f("jarvis.wakeName", "Wake name", Kind::Text, true),
             b("jarvis.verifyChains", "Confirm command chains", true),
-            b("jarvis.interpret", "Use OpenAI for unrecognized requests", true),
+            b("jarvis.interpret", "Interpret unrecognized phrases with AI", true),
+            f("jarvis.interpreter", "Interpretation service", Kind::Choice(INTERPRETERS), true),
         ],
     },
     Category { id: "verticalVideos", title: "Vertical Videos", rows: &[] },

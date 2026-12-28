@@ -145,6 +145,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 t.accent
             },
         );
+        if app.jarvis.hearing() {
+            let pulse = ui.input(|i| (i.time * 10.).sin() as f32);
+            p.rect_stroke(r.expand(1.), 13., Stroke::new(1.7 + 0.7 * pulse, Color32::from_rgb(151, 255, 225)), egui::StrokeKind::Inside);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+        }
         icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Mic, Color32::WHITE);
         ui.painter().galley(pos2(r.min.x + 25.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
         title_right = r.min.x - 12.0;

@@ -1987,6 +1987,7 @@ impl FilmcraftApp {
         self.pending_timeline_drop = None;
         panels::dialogs::show(self, &ctx);
         self.frames.finish_multicam_frame();
+        jarvis::draw_feedback(self, ui, body);
         if !self.ui.show_status_bar {
             // no bar to draw the job in, but a finished preview render still plays
             self.watch_jobs(ui.ctx());

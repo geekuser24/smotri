@@ -144,6 +144,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("jarvis.preview", "Preview voice command", [], None),
     uic!("speech.install", "Install model", [], None),
     uic!("jarvis.install", "Install Whisper base", [], None),
+    uic!("jarvis.askEffect", "Choose effect", [], None),
     uic!("jarvis.askShake", "Choose shake preset", [], None),
     uic!("jarvis.choose", "Answer Jarvis", [], None),
     uic!("jarvis.toggle", "Toggle voice control", ["Edit"], None),
@@ -234,7 +235,7 @@ pub(crate) fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &s
     if id.starts_with("inserts.") {
         return crate::inserts::command(app, id, params);
     }
-    if matches!(id, "jarvis.askShake" | "jarvis.choose") {
+    if matches!(id, "jarvis.askEffect" | "jarvis.askShake" | "jarvis.choose") {
         return crate::jarvis::clarification_command(app, ctx, id, params);
     }
     if id == "jarvis.preview" {

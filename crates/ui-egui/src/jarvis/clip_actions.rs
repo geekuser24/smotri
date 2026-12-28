@@ -61,18 +61,149 @@ fn delete(s: &str) -> Option<Intent> {
     {
         return None;
     }
-    let suffix = [" со сдвигом", " со смещением", " без зазора", " and close the gap", " and close gap"].iter().find_map(|a| rest.strip_suffix(a));
-    let source = suffix.unwrap_or(rest);
-    let mut params = if matches!(source, "его" | "ее" | "выделенный" | "выбранный клип" | "it" | "that clip" | "the selected clip")
-    {
+    let prefix = ["со сдвигом ", "со смещением ", "без зазора ", "с закрытием зазора "].iter().find_map(|s| rest.strip_prefix(s));
+    let suffix = [
+        " со сдвигом",
+        " со смещением",
+        " с последующим сдвигом",
+        " со сдвигом влево",
+        " без зазора",
+        " без пустоты",
+        " с закрытием зазора",
+        " и закрой зазор",
+        " и закрой пробел",
+        " and close the gap",
+        " and close gap",
+    ]
+    .iter()
+    .find_map(|a| rest.strip_suffix(a));
+    let source = prefix.or(suffix).unwrap_or(rest);
+    let ripple = verb == "ripple" || prefix.is_some() || suffix.is_some();
+    if matches!(
+        source,
+        "выделенные клипы"
+            | "выбранные клипы"
+            | "выделенное"
+            | "выделение"
+            | "их"
+            | "the selected clips"
+            | "selected clips"
+            | "them"
+            | "selection"
+    ) {
+        return Some(Intent::new(if ripple { "edit.rippleDelete" } else { "edit.clear" }, json!({})));
+    }
+    let mut params = if matches!(
+        source,
+        "его"
+            | "ее"
+            | "выделенный"
+            | "выбранный клип"
+            | "выделенный клип"
+            | "этот клип"
+            | "it"
+            | "that clip"
+            | "the selected clip"
+            | "selected clip"
+            | "this clip"
+    ) {
         json!({"selected":true})
     } else {
         json!({"target":explicit(source)?})
     };
-    if verb == "ripple" || suffix.is_some() {
+    if ripple {
         params["ripple"] = json!(true);
     }
     Some(Intent::new("voice.deleteClip", params))
+}
+
+// Numbers identifying clips must stay distinct from offsets. Require a
+// direction and a unit, never guess whether “move clip 2” means two frames.
+fn relative_move(s: &str) -> Option<Intent> {
+    let (verb, rest) = s.split_once(' ')?;
+    if !matches!(
+        verb,
+        "подвинь"
+            | "подвинуть"
+            | "сдвинь"
+            | "сдвинуть"
+            | "перемести"
+            | "переместить"
+            | "передвинь"
+            | "передвинуть"
+            | "смести"
+            | "сместить"
+            | "move"
+            | "shift"
+            | "nudge"
+    ) {
+        return None;
+    }
+    let words: Vec<_> = rest.split_whitespace().collect();
+    let mut dir = None;
+    let mut remaining = Vec::new();
+    for word in words {
+        let factor = match word {
+            "вправо" | "правее" | "вперед" | "позже" | "right" | "forward" | "later" => 1,
+            "влево" | "левее" | "назад" | "раньше" | "left" | "back" | "backward" | "earlier" => -1,
+            _ => {
+                remaining.push(word);
+                continue;
+            }
+        };
+        if dir.replace(factor).is_some() {
+            return None;
+        }
+    }
+    let sign = dir?;
+    let unit = remaining.pop()?;
+    let (at, n) = [2, 1].into_iter().find_map(|len| {
+        let at = remaining.len().checked_sub(len)?;
+        Some((at, super::seconds_number(&remaining.get(at..)?.join(" "))?))
+    })?;
+    if n <= 0.0 {
+        return None;
+    }
+    remaining.truncate(at);
+    if matches!(remaining.last(), Some(&"на" | &"by")) {
+        remaining.pop();
+    }
+    let mut params = match unit {
+        "кадр" | "кадра" | "кадров" | "frame" | "frames" if n.fract() == 0.0 && n <= 100_000.0 => json!({"frames":(n as i64)*i64::from(sign)}),
+        "секунду" | "секунды" | "секунд" | "сек" | "second" | "seconds" if n <= 86400.0 => json!({"seconds":n*f64::from(sign)}),
+        _ => return None,
+    };
+    let source = remaining.join(" ");
+    if !matches!(
+        source.as_str(),
+        "" | "клип"
+            | "клипы"
+            | "его"
+            | "ее"
+            | "их"
+            | "выделение"
+            | "выделенное"
+            | "выделенный"
+            | "выделенный клип"
+            | "выделенные клипы"
+            | "выбранный клип"
+            | "выбранные клипы"
+            | "этот клип"
+            | "it"
+            | "them"
+            | "clip"
+            | "clips"
+            | "the clip"
+            | "this clip"
+            | "the selected clip"
+            | "selected clip"
+            | "selected clips"
+            | "the selected clips"
+            | "selection"
+    ) {
+        params["target"] = explicit(&source)?;
+    }
+    Some(Intent::new("voice.moveClip", params))
 }
 
 fn position(s: &str) -> Option<i64> {
@@ -181,5 +312,5 @@ fn reorder(s: &str) -> Option<Intent> {
     Some(Intent::new("voice.reorder", params))
 }
 pub(super) fn parse(s: &str) -> Option<Intent> {
-    frame(s).or_else(|| delete(s)).or_else(|| reorder(s))
+    frame(s).or_else(|| relative_move(s)).or_else(|| delete(s)).or_else(|| reorder(s))
 }

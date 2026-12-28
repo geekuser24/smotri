@@ -74,6 +74,11 @@ fn clause(text: &str) -> Option<Intent> {
             " понизь ",
             " повысь ",
             " добавь ",
+            " накинь ",
+            " наложи ",
+            " примени ",
+            " установи ",
+            " поставь ",
             " разрежь ",
             " reduce ",
             " decrease ",
@@ -231,6 +236,12 @@ fn action(word: &str) -> bool {
             | "добавить"
             | "наложи"
             | "накинь"
+            | "накинуть"
+            | "примени"
+            | "измени"
+            | "выстави"
+            | "настрой"
+            | "смести"
             | "установи"
             | "select"
             | "highlight"
@@ -242,6 +253,9 @@ fn action(word: &str) -> bool {
             | "put"
             | "make"
             | "shift"
+            | "nudge"
+            | "adjust"
+            | "change"
             | "place"
             | "go"
             | "jump"
@@ -272,6 +286,23 @@ fn clauses(text: &str) -> Option<Vec<Intent>> {
             | ("и" | "а", Some("потом" | "затем" | "дальше" | "теперь"))
             | ("and", Some("then")) => 2,
             ("затем" | "потом" | "дальше" | "далее" | "then" | "afterwards", _) => 1,
+            (
+                "и" | "and",
+                Some(
+                    "масштаб"
+                    | "непрозрачность"
+                    | "поворот"
+                    | "частота"
+                    | "частоту"
+                    | "силу"
+                    | "сила"
+                    | "scale"
+                    | "opacity"
+                    | "rotation"
+                    | "frequency"
+                    | "strength",
+                ),
+            ) => 1,
             ("и" | "а" | "and", Some(next)) if action(next) || matches!(next, "там" | "now" | "please" | "пожалуйста") => 1,
             ("там" | "теперь" | "now", Some(next)) if action(next) && i > start => 1,
             _ => 0,
@@ -385,6 +416,92 @@ pub(super) fn parse(text: &str) -> Option<Intent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jarvis_cleanup_requests_analyze_the_selection_before_any_cuts() {
+        for phrase in [
+            "удали дубли лишние",
+            "убери все лишние дубли из выделенных клипов",
+            "вырежи повторы из клипа",
+            "remove repeated takes from the selected clips",
+            "cut out extra duplicate takes",
+        ] {
+            assert_eq!(parse(phrase).map(|i| i.id), Some("jarvis.cleanupDuplicates"), "{phrase}");
+        }
+        for phrase in [
+            "удали тишину из клипов",
+            "вырежи тишину из выделенного клипа",
+            "убрать все паузы из этих клипов",
+            "remove silent gaps from the selected clip",
+            "cut out all pauses",
+        ] {
+            assert_eq!(parse(phrase).map(|i| i.id), Some("jarvis.cleanupSilence"), "{phrase}");
+        }
+        for phrase in
+            ["удали тишину из", "удали дубли кроме первого", "не удаляй паузы", "remove silence then delete clip 2", "вырежи тишину из второго клипа и сохрани"]
+        {
+            assert!(parse(phrase).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn jarvis_spoken_moves_and_ripple_variants() {
+        for (phrase, expected) in [
+            ("подвинь выделенный клип вправо на 7 кадров", json!({"frames":7})),
+            ("сдвинь его на две секунды влево", json!({"seconds":-2.0})),
+            ("move the selected clips right by two seconds", json!({"seconds":2.0})),
+            ("shift clip 3 left 12 frames", json!({"target":{"ordinal":3},"frames":-12})),
+            ("перемести второй клип на 5 кадров назад", json!({"target":{"ordinal":2},"frames":-5})),
+        ] {
+            assert_eq!(parse(phrase), Some(Intent::new("voice.moveClip", expected)), "{phrase}");
+        }
+        for phrase in ["удали со сдвигом второй клип", "убери второй клип без пустоты", "ripple delete clip 2", "delete clip 2 and close the gap"]
+        {
+            assert_eq!(parse(phrase), Some(Intent::new("voice.deleteClip", json!({"target":{"ordinal":2},"ripple":true}))), "{phrase}");
+        }
+        for phrase in [
+            "подвинь его вправо влево на 3 кадра",
+            "shift clip 3 left 0 frames",
+            "перемести клип на 9999999 кадров вправо",
+            "delete clip 2 and close the gap except audio",
+        ] {
+            assert!(parse(phrase).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn jarvis_spoken_parameters_apply_to_the_new_effect_and_undo_once() {
+        let mut session = filmcraft_engine::Session::default();
+        session.execute("file.openDemoProject", json!({})).unwrap();
+        let before = session.project.clone();
+        let clip = session.active_sequence().unwrap().video_tracks[0].items[1].id;
+        for phrase in [
+            "выдели второй клип и накинь эффект шейкер затем частота 8 и сила 55 процентов",
+            "выдели второй клип, добавь шейкер, установи частоту на 8 и поставь силу на 55",
+            "select clip 2 then add effect shaker then set frequency to 8 and strength to 55 percent",
+        ] {
+            let i = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            assert_eq!(i.id, "voice.plan", "{phrase}");
+            session.execute(i.id, i.params).unwrap_or_else(|e| panic!("{phrase}: {e}"));
+            let c = session.active_sequence().unwrap().find_item(clip).unwrap().1;
+            let fx = c.effects.iter().rev().find(|e| e.effect == "shaker").unwrap();
+            assert_eq!(fx.f64_at("frequency", c.source_in), 8.);
+            assert_eq!(fx.f64_at("strength", c.source_in), 55.);
+            session.execute("edit.undo", json!({})).unwrap();
+            assert_eq!(session.project, before);
+        }
+        for (phrase, ef, param) in [
+            ("масштаб 125 процентов", "motion", "scale"),
+            ("в эффекте шейкер частота на 3", "shaker", "frequency"),
+            ("effect shaker strength to 35", "shaker", "strength"),
+            ("на втором клипе поставь контраст на 20", "brightness_contrast", "contrast"),
+            ("установи степень размытия на 5 в эффекте размытие по гауссу", "gaussian_blur", "blurriness"),
+        ] {
+            let i = parse(phrase).unwrap_or_else(|| panic!("{phrase}"));
+            assert_eq!(i.params["effect"], ef, "{phrase}");
+            assert_eq!(i.params["param"], param, "{phrase}");
+        }
+    }
+
     #[test]
     fn jarvis_spoken_chain_edits_the_original_clip_and_undo_restores_the_demo() {
         let mut session = filmcraft_engine::Session::default();

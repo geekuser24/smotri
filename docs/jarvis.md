@@ -4,7 +4,7 @@
 
 1. Open **Settings → Jarvis** and choose **Speech recognition**. To work offline, select
    **Local · Whisper base**, click **Install Whisper base** while online (about 293 MB),
-   and leave **Use OpenAI for unrecognized requests** off. Use **Verify and repair**
+   and leave **Interpret unrecognized phrases with AI** off. Use **Verify and repair**
    if the model files are missing or damaged. Local recognition requires a build with
    the `whisper` feature, enabled by default in the desktop app.
 2. Keep the default **Jarvis** / **Джарвис** or set **Wake name**. A custom name
@@ -22,6 +22,23 @@
    Listening starts off at every launch. Changing Jarvis preferences stops the current
    session. Click again to start with the new settings. Clearing **Enable Jarvis**
    also hides the button and blocks activation until re-enabled.
+
+## What you see while speaking
+
+The outline of the header button pulses when the microphone detects sound. The
+lower-left overlay shows **Listening…**, a draft when available, then your request
+and the action, question or error. Check the reply before repeating a command.
+The outline indicates audio activity. Wait for the reply to see whether Jarvis
+understood the request.
+
+- **ElevenLabs** and **OpenAI Live** show partial transcripts as the service returns
+  them. Words can change while you are speaking.
+- **Local Whisper** can show drafts for longer phrases. If a draft takes too long,
+  Jarvis skips further drafts for that session to prioritize final recognition.
+- **GPT Transcribe** and **Whisper 1** wait for a pause and show the final phrase.
+
+Drafts can appear before the wake name is detected. They stay out of status history
+and UI inspection. Only a final transcript can trigger an action or an AI request.
 
 ## Recognition and privacy
 
@@ -45,16 +62,27 @@ separately in **Settings → Media Analysis & Transcription**. That setting appl
 audio, including clip and timeline transcripts, speech protection, duplicate takes and the
 audio step of Vertical Videos. To keep both microphone and project audio on this computer,
 choose **Local** in both settings and install the required models. Online searches, optional
-GPT interpretation and Vertical Videos scoring can still contact external services.
+AI interpretation and Vertical Videos scoring can still contact external services.
 
 Stop listening before entering keys in **Settings → Jarvis**. Choose Automatic or
-ElevenLabs to see the ElevenLabs field. The OpenAI field appears for OpenAI
-recognition or optional interpretation and shares the key with Vertical Videos.
-**OK** saves a replacement and **Cancel** discards the draft. On macOS, Keychain stores
-the keys under `Smotri.Jarvis.ElevenLabs` and `Smotri.VerticalVideos.OpenAI`, account
-`api-key`. ElevenLabs also checks the previous FilmCraft entry. Other desktop platforms
-keep entered keys for the session. The app also accepts `ELEVENLABS_API_KEY` and
-`OPENAI_API_KEY`. Projects, preferences and UI inspection exclude the key fields.
+ElevenLabs for the ElevenLabs field. The OpenAI field appears for OpenAI recognition
+or interpretation and shares the key with Vertical Videos. To enter a Gemini or Grok
+key, enable **Interpret unrecognized phrases with AI** and choose the matching
+**Interpretation service**. Save with **OK** before switching services. **Cancel**
+discards unsaved key changes.
+
+| Service | Environment variable | macOS Keychain service |
+| --- | --- | --- |
+| ElevenLabs | `ELEVENLABS_API_KEY` | `Smotri.Jarvis.ElevenLabs` |
+| OpenAI | `OPENAI_API_KEY` | `Smotri.VerticalVideos.OpenAI` |
+| Google Gemini | `GEMINI_API_KEY` | `Smotri.Jarvis.Gemini` |
+| xAI · Grok | `XAI_API_KEY` | `Smotri.Jarvis.Grok` |
+
+On macOS the Keychain account is `api-key`. ElevenLabs also checks the previous
+FilmCraft entry. A saved key takes precedence over the environment variable.
+Other desktop platforms keep keys entered in Settings for the session. Projects,
+preferences and UI inspection exclude the key fields. Never paste keys into
+the phrase preview or dictate them.
 
 Microphone commands are processed in memory. The latest phrase may appear in status,
 review and control-channel feedback. Avoid dictating secrets. Stopping clears pending
@@ -148,7 +176,7 @@ A plain deletion leaves a vacancy. Ripple Delete closes the gap, so it cannot be
 by “in its place”. Select or identify a new target after deletion. “Delete it, split it”
 is rejected. Use a single request when addressing a clip by name.
 
-Chains support navigation, selection, markers, deletion, reordering, duration, midpoint
+Chains support navigation, selection, markers, deletion, movement, reordering, duration, midpoint
 splits, effects, numeric parameters, adjustment layers and explicit shake presets.
 A target named in an effect step becomes the selection for subsequent pronouns.
 A midpoint split keeps the first half selected and puts any extra frame in the second
@@ -161,26 +189,59 @@ editor selection. Successful project edits in the chain share one Undo. Ask for 
 amounts, such as “decrease brightness by 20 percent”. A phrase like “a little darker”
 has no defined amount.
 
-### Confirmation and optional GPT interpretation
+### Confirmation and optional AI interpretation
 
-- **Confirm command chains** is off by default. Enable it to review locally understood
-  chains before editing. A recognized single command can still run immediately.
-- **Use OpenAI for unrecognized requests** is a separate opt-in, off by default.
-  When the grammar cannot resolve an addressed request, the app may send its text
-  to OpenAI for a proposed plan, even with local microphone recognition. The request
-  includes the utterance and fixed action templates, without attaching recordings,
-  project files or timeline state. Spoken names and other details in the utterance
-  are part of the text. An OpenAI key is required.
-- The model can suggest up to eight supported actions using numbered or selected clips
-  and bounded integer values. The editor checks the result against its templates,
-  local grammar and allowed timeline commands. **Every GPT suggestion requires approval**,
-  including a single action. Check the displayed targets, order and values carefully.
-- In **Review voice actions**, click **Confirm** / **Cancel** or say “confirm” /
-  “cancel” or «подтверждаю» / «отмена» within 30 seconds. A change to the project,
-  sequence, selection or playhead invalidates the proposal. Repeat the request in
-  the new context. Turning listening off also clears the proposal.
+**Confirm command chains** is off by default. Enable it to review locally understood
+chains before editing. A recognized single command can still run immediately.
 
-## Ripple delete with overlapping synced layers
+For conversational commands that the local grammar misses, open **Settings → Jarvis**.
+Enable **Interpret unrecognized phrases with AI**, which starts off by default.
+Choose one **Interpretation service** and enter its key.
+
+| Service | Setting value | Model |
+| --- | --- | --- |
+| OpenAI | `openai` | `gpt-5.4-mini` |
+| Google Gemini | `gemini` | `gemini-3.1-flash-lite` |
+| xAI · Grok | `grok` | `grok-4.3` |
+
+1. Jarvis tries the local command grammar first. A local match skips interpretation,
+   even if the command later fails because a track is locked. The phrase preview
+   always stays local. Cloud speech recognition can still incur separate charges.
+2. If you address Jarvis and the grammar misses your request, Jarvis can send
+   the text to the selected service with fixed templates. The provider may charge
+   for an unclear answer.
+   The interpreter receives no recording, project file or timeline state. Names and
+   details spoken in the phrase are part of the text. Jarvis filters common credential
+   patterns and cancellations and avoids sending requests while a dialog is open.
+3. The model can return an empty plan. If Jarvis is unsure, name the clip, action,
+   direction and amount as needed. For example, say “shift clip 3 left 12 frames”.
+   Jarvis rejects incomplete replies, unknown actions and invalid numbers as a whole.
+   It checks the proposal against the local grammar and allows up to eight steps.
+   A cleanup suggestion can only start a separate analysis of selected clips.
+4. **Every AI suggestion requires approval**, including a single action. Check the
+   original request, targets, order and values in **Review voice actions**. Click
+   **Confirm** / **Cancel** or say “confirm” / “cancel” or «подтверждаю» / «отмена»
+   within 30 seconds. Changing the project, sequence, selection, selected effect or
+   playhead invalidates the proposal. Pause playback before requesting a suggestion.
+   Turning listening off also clears pending proposals.
+
+## Moving clips and closing gaps
+
+Use a direction and a distance to move clips on their tracks. Select the clips first
+or identify one by number. Linked audio follows. Jarvis rejects a move that would
+start before the timeline or overwrite another clip.
+
+| Goal | Russian | English |
+| --- | --- | --- |
+| Shift the selection | подвинь выделенный клип вправо на 7 кадров | move the selected clips right by two seconds |
+| Shift a numbered clip | перемести второй клип на 5 кадров назад | shift clip 3 left 12 frames |
+| Remove a clip and close the gap | убери второй клип без пустоты | delete clip 2 and close the gap |
+
+“Move **playhead** left by 10 frames” moves the cursor. “Move the selected **clips**
+left by 10 frames” changes the edit. Use “move third clip to second position” to
+change clip order.
+
+### Ripple delete with overlapping synced layers
 
 Jarvis uses the normal Ripple Delete first. If an unselected sync-locked layer
 blocks it, it closes only the selected clips' tracks (or the selected gap's track).
@@ -238,8 +299,9 @@ audio sequence. Keep the WAV with the project. Voice commands leave the working 
 active. Open the dated sequence in **Text → Transcript** to review it. Desktop transcription
 from the Text panel or the Transcribe Sequence dialog opens the result automatically.
 
-Voice pause removal applies the cuts immediately after successful analysis. To approve pauses
-individually, use [manual cleanup](#manual-cleanup-of-selected-clips).
+**The following explicitly scoped pause-removal commands apply cuts immediately**
+after successful analysis. For a review first, select clips and say “analyze silence”
+or «удали тишину из клипов». See [manual cleanup](#manual-cleanup-of-selected-clips).
 
 - «удали паузы учитывая все слои» / “remove pauses all layers” keeps gaps with audible music
   or effects and removes sustained quiet outside recognized speech.
@@ -281,6 +343,31 @@ add named or timed timeline markers; next/previous/delete marker commands remain
 available. Each edit can be undone in one step.
 
 ## Spoken clarifications
+
+For volume, say «Джарвис, громкость минус шесть децибел» or “Jarvis, volume 50 percent”.
+An absolute volume from 0% to 100% sets linear gain from silence to unity (0 dB).
+50% is approximately −6.02 dB. Use dB to request gain above unity.
+
+### Adding an effect by name
+
+With a clip selected, you can say just the exact effect name after the wake word,
+for example «Джарвис, размытие по Гауссу». Without a selection this shortcut does nothing.
+
+Select a clip and say “Jarvis, add an effect” or «Джарвис, накинь эффект». When the
+question appears, say “Shaker” or «размытие по Гауссу» within 30 seconds. The reply
+can omit the wake name. Say “cancel” to leave the clip unchanged. Changing
+the selection, sequence, project or playhead invalidates the pending choice.
+
+To adjust an effect afterward, address Jarvis again. Try «Джарвис, в эффекте шейкер
+частота на 3» or “Jarvis, effect shaker strength to 35”. You can also give the full
+instruction in a single turn.
+
+- «Джарвис, выдели второй клип и накинь эффект шейкер, затем частота 8 и сила 55 процентов».
+- “Jarvis, select clip 2 then add effect Shaker then set frequency to 8 and strength to 55 percent.”
+- «Джарвис, на втором клипе поставь контраст на 20».
+- «Джарвис, масштаб 125 процентов».
+
+### Choosing a shake preset
 
 «Джарвис, добавь шейк» / “Jarvis, add shake” (also «добавь здесь тряску») offers three presets.
 
@@ -423,7 +510,12 @@ current review. It preserves edits you already accepted.
 
 ### Review with Jarvis
 
-Use your wake name before each phrase. For silence, say «проанализируй тишину» /
+Select the clips and use your wake name before each request. «Удали тишину из клипов»
+and “remove silent gaps from the selected clip” start a silence review. «Удали дубли
+лишние» and “remove repeated takes from the selected clips” start a duplicate review.
+Both let you inspect the results before cutting. Ask for each analysis separately.
+
+For silence, say «проанализируй тишину» /
 “analyze silence” to start a local analysis with an automatic threshold. Review the
 checkboxes in the panel. «Примени удаление тишины» / “apply silence removal” removes
 only the checked pauses in that review.
@@ -503,14 +595,15 @@ and can be undone in one step; missing selection inputs produce an actionable er
   See [transcription commands](transcripts.md#commands) for clip and timeline options.
 - `jarvis.preview {"text":"delete clip 2 v1 then move clip 3 in its place"}`
   takes a phrase **without** the wake name and returns the local command ID and
-  parameters. It does not execute the command, open a microphone or request GPT.
+  parameters. It does not execute the command, open a microphone or contact an interpreter.
 - `prefs.set` accepts `jarvis.enabled`, `jarvis.provider`, `jarvis.wakeName`,
-  `jarvis.verifyChains` and `jarvis.interpret`. Use the provider IDs in the table above.
+  `jarvis.verifyChains`, `jarvis.interpret` and `jarvis.interpreter`. Use the recognition
+  IDs for `provider` and one of `openai`, `gemini` or `grok` for `interpreter`.
 - The `jarvis` object in `ui.inspect` includes `active`, `ready`, `feedback`,
-  `speaking` and `awaitingChoice`. The latter refers to the shake question.
+  `speaking` and `awaitingChoice`. The latter covers effect and shake questions.
 - Widget IDs include `header.jarvis`, `settings.category.jarvis`,
-  `settings.jarvis.wakeName`, `settings.jarvis.provider`, `jarvis.probe`,
-  `jarvis.commandSearch`, `jarvis.confirm`, `jarvis.reject`, `settings.ok` and
+  `settings.jarvis.wakeName`, `settings.jarvis.provider`, `settings.jarvis.interpreter`,
+  `jarvis.probe`, `jarvis.commandSearch`, `jarvis.confirm`, `jarvis.reject`, `settings.ok` and
   `settings.cancel`. Keep credentials out of automation transcripts.
 
 The UI and grammar live in `crates/ui-egui/src/jarvis.rs` and its modules.
@@ -522,8 +615,13 @@ The optional `FILMCRAFT_JARVIS_SPEECH_FIXTURES` test reads a JSON array with at 
 test uses an installed Whisper base model and `FILMCRAFT_JARVIS_PCM` pointing to mono
 16 kHz signed 16-bit little-endian PCM. Use synthetic or authorized audio.
 
+The ignored `jarvis_interpreter_live` test sends two synthetic text requests to one
+provider. Set `SMOTRI_TEST_INTERPRETER` to its setting value and supply the matching
+API key via the environment. The test checks a frame number and an unclear request.
+It bypasses saved credentials and the microphone. API charges may apply.
+
 Earlier checks on 2026-10-24 exercised the original Scribe path using synthetic Russian
 and English speech, a separate demo project, editing and Undo comparisons, shake choices,
 batch transcription and Beat Edit export. Those checks predate the new provider choices,
-custom wake name and GPT review. Test recognition with the intended input device,
+custom wake name and AI review. Test recognition with the intended input device,
 network and language before using it on a live project.

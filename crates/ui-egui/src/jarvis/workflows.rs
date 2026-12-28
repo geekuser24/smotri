@@ -1,7 +1,99 @@
 //! Bounded voice grammar for docked media workflows. Ordinals refer to visible result order.
 use super::grammar::{Intent, number};
 use serde_json::json;
+// A spoken request to clean selected audio opens analysis for review. Never
+// implicitly accept proposed edits or widen an unspecified scope to all tracks.
+fn cleanup(s: &str) -> Option<Intent> {
+    let (verb, rest) = s.split_once(' ')?;
+    if !matches!(
+        verb,
+        "удали"
+            | "удалить"
+            | "убери"
+            | "убрать"
+            | "вырежи"
+            | "вырежь"
+            | "вырезать"
+            | "срежь"
+            | "почисти"
+            | "найди"
+            | "проанализируй"
+            | "delete"
+            | "remove"
+            | "trim"
+            | "cut"
+            | "find"
+            | "analyze"
+    ) {
+        return None;
+    }
+    let body = rest.strip_prefix("out ").filter(|_| verb == "cut").unwrap_or(rest);
+    let mut parts = body.split_whitespace();
+    let mut kind = None;
+    let mut count = 0;
+    while let Some(w) = parts.next() {
+        let next = match w {
+            "из" | "с" | "в" | "на" | "from" | "in" | "on" => break,
+            "все" | "всю" | "лишнюю" | "лишние" | "ненужные" | "повторные" | "повторяющиеся" | "длинные" | "the" | "all" | "extra" | "unwanted" =>
+            {
+                continue;
+            }
+            "тишину" | "тишина" | "паузы" | "silence" | "silences" | "pauses" => false,
+            "дубли" | "дубликаты" | "повторы" | "duplicates" | "retakes" => true,
+            "silent" if matches!(parts.next(), Some("gaps" | "sections")) => false,
+            "duplicate" | "repeated" if parts.next() == Some("takes") => true,
+            _ => return None,
+        };
+        kind = Some(next);
+        count += 1;
+    }
+    if count != 1 {
+        return None;
+    }
+    let suffix = parts.collect::<Vec<_>>().join(" ");
+    let last = body.split_whitespace().last()?;
+    if suffix.is_empty() && matches!(last, "из" | "с" | "в" | "на" | "from" | "in" | "on") {
+        return None;
+    }
+    if !suffix.is_empty() {
+        let src = suffix.strip_prefix("the ").unwrap_or(&suffix);
+        if !matches!(
+            src,
+            "клипа"
+                | "клипов"
+                | "клипе"
+                | "клипах"
+                | "этом клипе"
+                | "этого клипа"
+                | "этих клипов"
+                | "выделения"
+                | "выделенном"
+                | "выделенном клипе"
+                | "выделенных клипах"
+                | "выделенного клипа"
+                | "выделенных клипов"
+                | "выбранного клипа"
+                | "выбранных клипов"
+                | "выбранном клипе"
+                | "выбранных клипах"
+                | "clip"
+                | "clips"
+                | "this clip"
+                | "these clips"
+                | "selected clip"
+                | "selected clips"
+                | "selection"
+        ) {
+            return None;
+        }
+    }
+    Some(Intent { id: if kind? { "jarvis.cleanupDuplicates" } else { "jarvis.cleanupSilence" }, params: json!({}) })
+}
+
 pub(super) fn parse(s: &str) -> Option<Intent> {
+    if let Some(i) = cleanup(s) {
+        return Some(i);
+    }
     for (phrases, param, value) in [
         (&["включи хит режим", "shaker hit mode on"][..], "hit_mode", json!(true)),
         (&["выключи хит режим", "непрерывная тряска", "shaker hit mode off"][..], "hit_mode", json!(false)),

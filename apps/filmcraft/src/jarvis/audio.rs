@@ -1,6 +1,21 @@
 //! Streaming microphone adapter. All inputs are mono, 100 ms, little endian i16.
 //! Keep 300 ms of pre-roll. Never submit the prefix of an overlong request.
 use super::*;
+mod preview;
+pub(super) use preview::Preview;
+
+fn rms(data: &[u8]) -> Option<f64> {
+    let (samples, extra) = data.as_chunks::<2>();
+    if samples.is_empty() || !extra.is_empty() || data.len() > 9600 {
+        return None;
+    }
+    Some((samples.iter().map(|p| f64::from(i16::from_le_bytes(*p)).powi(2)).sum::<f64>() / samples.len() as f64).sqrt())
+}
+
+fn above_floor(level: f64, floor: f64) -> bool {
+    level > (floor * 2.7).clamp(115., 850.)
+}
+
 #[derive(Default)]
 pub(super) struct Detector {
     pre: std::collections::VecDeque<Vec<u8>>,
@@ -15,11 +30,8 @@ pub(super) struct Packet {
 }
 impl Detector {
     pub fn push(&mut self, data: Vec<u8>) -> Result<Option<Packet>, String> {
-        if data.is_empty() || !data.len().is_multiple_of(2) || data.len() > 9600 {
-            return Err("Invalid voice packet".into());
-        }
-        let rms = (data.as_chunks::<2>().0.iter().map(|p| f64::from(i16::from_le_bytes(*p)).powi(2)).sum::<f64>() / (data.len() / 2) as f64).sqrt();
-        let voiced = rms > (self.floor * 2.7).clamp(115., 850.);
+        let rms = rms(&data).ok_or("Invalid voice packet")?;
+        let voiced = above_floor(rms, self.floor);
         if self.speech == 0 {
             self.pre.push_back(data);
             if self.pre.len() > 4 {
@@ -102,6 +114,14 @@ pub(super) struct Source<'a> {
     pub key: &'a str,
     pub wake_name: &'a str,
 }
+
+// Whisper works on a complete buffer. On responsive devices show a few
+// genuine local decodes during speech. Never send a prefix to a paid API or
+// use it to run a command. Stop speculative work before the 8 s encoder window.
+fn draft_due(local: bool, detector: &Detector, caught_up: bool) -> bool {
+    local && caught_up && detector.quiet == 0 && matches!(detector.speech, 15 | 35 | 55)
+}
+
 pub(super) fn phrases(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -109,8 +129,10 @@ pub(super) fn phrases(
     stop: &Arc<AtomicBool>,
     events: &SyncSender<Event>,
     Source { provider, key, wake_name }: Source<'_>,
+    preview: &Preview,
 ) -> Result<(), String> {
     let mut local = if provider == "local" { Some(local::Recognizer::load()?) } else { None };
+    let mut drafts_enabled = local.is_some();
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -126,17 +148,23 @@ pub(super) fn phrases(
         if failed.load(Ordering::Acquire) || last.elapsed() > Duration::from_secs(5) {
             return Err("Microphone stopped providing audio".into());
         }
-        let Some(raw) = pending.pop_front().or_else(|| rx.recv_timeout(Duration::from_millis(150)).ok()) else { continue };
+        let raw = if let Some(chunk) = pending.pop_front() {
+            chunk
+        } else {
+            let Ok(chunk) = rx.recv_timeout(Duration::from_millis(150)) else { continue };
+            preview.observe(&chunk);
+            chunk
+        };
         last = Instant::now();
         if let Some(packet) = detector.push(convert(&raw, config.sample_rate.0, 16000)?)? {
             pcm.extend(packet.audio);
-            if packet.end {
+            if packet.end || draft_due(drafts_enabled, &detector, pending.is_empty()) {
                 // Preserve the start of the next phrase during inference, including
                 // negations. Never play back stale requests or execute a suffix after a gap.
                 let ended = Instant::now();
                 let result = std::thread::scope(|scope| -> Result<String, String> {
                     let (tx, result) = mpsc::sync_channel(1);
-                    let samples = std::mem::take(&mut pcm);
+                    let samples = if packet.end { std::mem::take(&mut pcm) } else { pcm.clone() };
                     let engine = local.as_mut();
                     std::thread::Builder::new()
                         .name("Voice phrase".into())
@@ -145,7 +173,8 @@ pub(super) fn phrases(
                                 Some(model) => {
                                     model.transcribe(&samples.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect::<Vec<_>>(), wake_name)
                                 }
-                                None => super::cloud::file(key, provider, &samples),
+                                None if packet.end => super::cloud::file(key, provider, &samples),
+                                None => Err("Partial recognition requires the local model".into()),
                             }))
                             .unwrap_or_else(|_| Err("Voice inference failed".into()));
                             let _ = tx.send(value);
@@ -161,6 +190,7 @@ pub(super) fn phrases(
                             Err(_) => {
                                 for _ in 0..4 {
                                     let Ok(chunk) = rx.try_recv() else { break };
+                                    preview.observe(&chunk);
                                     if pending.len() >= 24 {
                                         // Slow network, but no follow-up speech. Retain the pre-roll.
                                         let quiet = pending
@@ -181,7 +211,20 @@ pub(super) fn phrases(
                 if ended.elapsed() > Duration::from_secs(15) {
                     return Err("Speech recognition timed out. Repeat the command.".into());
                 }
-                if !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) && !result.is_empty() && result.len() <= 2048 {
+                if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                    continue;
+                }
+                if !packet.end {
+                    // Leave headroom for the final recognition after the VAD's
+                    // 900 ms pause. Disable previews on slower CPUs for this run.
+                    drafts_enabled = ended.elapsed() < Duration::from_millis(650);
+                    if drafts_enabled {
+                        preview.partial(&result);
+                    }
+                    continue;
+                }
+                preview.clear();
+                if !result.is_empty() && result.len() <= 2048 {
                     events.try_send(Event::Transcript(result, Instant::now())).map_err(|_| "Voice queue closed")?;
                 }
             }
@@ -193,6 +236,26 @@ pub(super) fn phrases(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_requires_local_audio_and_does_not_consume_the_final() {
+        let mut detector = Detector::default();
+        let mut observed = vec![];
+        for i in 1..=80 {
+            let data = 1000i16.to_le_bytes().repeat(1600);
+            detector.push(data).unwrap();
+            assert!(!draft_due(false, &detector, true));
+            assert!(!draft_due(true, &detector, false));
+            if draft_due(true, &detector, true) {
+                observed.push(i);
+            }
+        }
+        assert_eq!(observed, [15, 35, 55]);
+        for i in 1..=9 {
+            assert_eq!(detector.push(vec![0; 3200]).unwrap().unwrap().end, i == 9);
+            assert!(!draft_due(true, &detector, true));
+        }
+    }
+
     #[test]
     fn rates_and_boundaries() {
         for rate in [8000, 16000, 22050, 24000, 44100, 48000] {

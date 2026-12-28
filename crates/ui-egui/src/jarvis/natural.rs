@@ -152,14 +152,49 @@ fn effect_name(s: &str) -> Option<&'static str> {
         "черно белый" | "черно белый эффект" | "чб" | "black and white" | "black white" | "обесцвечивание" => {
             return Some("black_white");
         }
-        "шейкер" | "шэйкер" | "shaker" | "camera shake" => return Some("shaker"),
-        "яркость" | "brightness" => return Some("brightness_contrast"),
+        "шейкер" | "шейк" | "шэйкер" | "shake" | "shaker" | "camera shake" => return Some("shaker"),
+        "яркость" | "яркость и контраст" | "яркость и контрастность" | "brightness and contrast" | "brightness" => {
+            return Some("brightness_contrast");
+        }
+        "размытие" | "размытие по гауссу" | "гауссово размытие" | "гаусс" | "блюр" | "гауссиан блюр" | "blur" =>
+        {
+            return Some("gaussian_blur");
+        }
+        "инверсия" | "инверсию" | "инвертирование" | "инверт" | "инверсию цвета" | "инверсия цвета" | "инвертировать цвета" | "invert colors" =>
+        {
+            return Some("invert");
+        }
+        "движение" => return Some("motion"),
+        "громкость" => return Some("volume"),
+        "непрозрачность" => return Some("opacity"),
         _ => {}
     }
     let mut found = effect_defs().iter().filter(|d| [d.id, d.name, Language::Ru.tr(d.name)].iter().any(|n| normalize(n) == s));
     let first = found.next()?;
     found.next().is_none().then_some(first.id)
 }
+// Match an exact effect name in a follow-up or a complete addressed request.
+// A reply cannot change the captured target, execute a chain or trigger a menu.
+pub(in crate::jarvis) fn effect_reply(text: &str) -> Option<Intent> {
+    if text.chars().take(513).count() > 512 {
+        return None;
+    }
+    let n = normalize(text);
+    let name = ["эффект ", "effect ", "добавь эффект ", "накинь эффект ", "add effect ", "apply effect "]
+        .iter()
+        .find_map(|prefix| n.strip_prefix(prefix))
+        .unwrap_or(&n);
+    let id = effect_name(name)?;
+    let def = find_effect(id)?;
+    if def.intrinsic
+        || !matches!(def.kind, filmcraft_project::EffectKind::Video | filmcraft_project::EffectKind::Audio)
+        || filmcraft_project::graphic::is_layer_id(id)
+    {
+        return None;
+    }
+    Some(Intent::new("voice.effect", json!({"effect":id})))
+}
+
 fn effect_action(s: &str) -> Option<Intent> {
     let mut placement = None;
     let mut s = s;
@@ -180,16 +215,28 @@ fn effect_action(s: &str) -> Option<Intent> {
     }
     let mut phrase = s;
     let mut t = None;
-    for sep in [" на ", " on "] {
+    for sep in [" на ", " on ", " to "] {
         if let Some((a, b)) = s.split_once(sep)
             && (b.contains("клип") || b.contains("clip"))
         {
             phrase = a;
-            t = Some(target(b)?);
+            if !matches!(b, "выделенные клипы" | "выбранные клипы" | "selected clips" | "the selected clips") {
+                t = Some(target(b)?);
+            }
             break;
         }
     }
     phrase = phrase.strip_suffix(" на него").or_else(|| phrase.strip_suffix(" на клип")).unwrap_or(phrase);
+    if t.is_none() {
+        for prefix in
+            ["на выделенный клип ", "на выбранный клип ", "на выделенные клипы ", "на клип ", "на него ", "to the selected clip ", "on the selected clip "]
+        {
+            if let Some(rest) = phrase.strip_prefix(prefix) {
+                phrase = rest;
+                break;
+            }
+        }
+    }
     if matches!(phrase, "шейк" | "тряску" | "shake" | "здесь тряску" | "здесь шейк" | "тряску здесь" | "shake here") {
         let mut p = json!({});
         if let Some(t) = t {
@@ -229,6 +276,9 @@ fn property(s: &str) -> Option<Intent> {
         (rest, None)
     };
     let (label, value) = body.split_once(" на ").or_else(|| body.split_once(" to ")).or_else(|| body.split_once(" значение "))?;
+    property_value(effect, label, value)
+}
+fn property_value(effect: Option<&str>, label: &str, value: &str) -> Option<Intent> {
     let defs: Vec<_> = effect_defs()
         .iter()
         .filter(|d| effect.is_none_or(|id| d.id == id))
@@ -249,13 +299,12 @@ fn property(s: &str) -> Option<Intent> {
             _ => return None,
         }),
         filmcraft_project::effect::ParamKind::Float { .. } | filmcraft_project::effect::ParamKind::Angle => {
-            let (sign, v) = if let Some(v) = value.strip_prefix("минус ").or_else(|| value.strip_prefix("minus ")) { (-1., v) } else { (1., value) };
-            let n = if let Some((a, b)) = v.split_once(" точка ").or_else(|| v.split_once(" point ")) {
-                format!("{}.{}", super::number(a)?, super::number(b)?).parse::<f64>().ok()?
-            } else {
-                super::number(v)? as f64
-            };
-            json!(n * sign)
+            let n = effect_settings::numeric_value(effect, first, value)?;
+            if !n.is_finite() || n.abs() > 1_000_000.0 || matches!(&first.kind,filmcraft_project::effect::ParamKind::Float{min,max,..} if n < *min || n > *max)
+            {
+                return None;
+            }
+            json!(n)
         }
         _ => return None,
     };
@@ -276,6 +325,8 @@ fn seconds_number(s: &str) -> Option<f64> {
 }
 #[path = "clip_actions.rs"]
 mod clip_actions;
+#[path = "effect_settings.rs"]
+mod effect_settings;
 
 fn editing_action(s: &str) -> Option<Intent> {
     if let Some(i) = clip_actions::parse(s) {
@@ -354,7 +405,7 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
             return Some(Intent::new("voice.selectEffect", json!({"effect":effect_name(name)?})));
         }
     }
-    if let Some(p) = property(s) {
+    if let Some(p) = property(s).or_else(|| effect_settings::parse(s)) {
         return Some(p);
     }
     for (prefix, remove) in
@@ -414,7 +465,22 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
     if matches!(s, "перейди к предыдущему клипу" | "go to previous clip") {
         return Some(Intent::new("timeline.selectPrevClip", json!({})));
     }
-    for prefix in ["добавь ", "накинь ", "наложи ", "сделай ", "add ", "apply "] {
+    for prefix in [
+        "добавь ",
+        "добавить ",
+        "накинь ",
+        "накинуть ",
+        "наложи ",
+        "примени ",
+        "применить ",
+        "поставь эффект ",
+        "сделай ",
+        "add an effect ",
+        "apply an effect ",
+        "apply the effect ",
+        "add ",
+        "apply ",
+    ] {
         if let Some(rest) = s.strip_prefix(prefix)
             && let Some(i) = effect_action(rest)
         {

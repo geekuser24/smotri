@@ -5,6 +5,7 @@ mod conversation;
 mod natural;
 #[path = "registry.rs"]
 mod registry;
+pub(super) use natural::effect_reply;
 pub(super) use registry::{button_name, catalog};
 use serde_json::{Value, json};
 
@@ -27,8 +28,35 @@ pub(super) const COMMANDS: &[(&str, &[&str])] = &[
     ("jarvis.shortsSelectAll", &["выбери все шортсы", "выдели все фрагменты", "select all shorts"]),
     ("jarvis.shortsCreate", &["создай выбранные шортсы", "создай шортсы", "create selected shorts", "create shorts"]),
     ("jarvis.shortsExport", &["экспортируй шортсы", "экспорт выбранных шортсов", "export shorts", "batch export shorts"]),
-    ("jarvis.cleanupSilence", &["проанализируй тишину", "анализ пауз", "найди тишину в выделенном", "analyze silence", "find silent gaps"]),
-    ("jarvis.cleanupDuplicates", &["проанализируй дубли", "найди повторные дубли", "analyze duplicate takes", "find repeated takes"]),
+    (
+        "jarvis.askEffect",
+        &["накинь эффект", "добавь эффект", "примени эффект", "наложи эффект", "add an effect", "add effect", "apply effect", "apply an effect"],
+    ),
+    (
+        "jarvis.cleanupSilence",
+        &[
+            "удали тишину из клипа",
+            "убери тишину из клипов",
+            "remove silence from selected clips",
+            "проанализируй тишину",
+            "анализ пауз",
+            "найди тишину в выделенном",
+            "analyze silence",
+            "find silent gaps",
+        ],
+    ),
+    (
+        "jarvis.cleanupDuplicates",
+        &[
+            "удали лишние дубли",
+            "удали дубли лишние",
+            "remove duplicate takes",
+            "проанализируй дубли",
+            "найди повторные дубли",
+            "analyze duplicate takes",
+            "find repeated takes",
+        ],
+    ),
     ("audioCleanup.apply", &["примени удаление тишины", "apply silence removal"]),
     ("audioCleanup.cancel", &["отмени анализ звука", "cancel audio analysis"]),
     ("downloader.probe", &["проверь ссылку загрузчика", "проверить ссылку", "check download link"]),
@@ -105,9 +133,23 @@ pub(super) const COMMANDS: &[(&str, &[&str])] = &[
     ("playhead.prevEdit", &["предыдущая склейка", "предыдущий разрез", "previous edit"]),
     ("playhead.selectedClipStart", &["в начало клипа", "go to clip start"]),
     ("playhead.selectedClipEnd", &["в конец клипа", "go to clip end"]),
-    ("timeline.selectClipAtPlayhead", &["выдели под курсором", "выдели клип под курсором", "select clip at playhead"]),
-    ("timeline.selectNextClip", &["выдели следующий клип", "следующий клип", "select next clip"]),
-    ("timeline.selectPrevClip", &["выдели предыдущий клип", "предыдущий клип", "select previous clip"]),
+    (
+        "timeline.selectClipAtPlayhead",
+        &[
+            "выдели",
+            "выбери клип под курсором",
+            "выдели текущий клип",
+            "select current clip",
+            "выдели под курсором",
+            "выдели клип под курсором",
+            "select clip at playhead",
+        ],
+    ),
+    ("timeline.selectNextClip", &["выдели следующий", "выбери следующий клип", "select next", "выдели следующий клип", "следующий клип", "select next clip"]),
+    (
+        "timeline.selectPrevClip",
+        &["выдели предыдущий", "выбери предыдущий клип", "select previous", "выдели предыдущий клип", "предыдущий клип", "select previous clip"],
+    ),
     ("timeline.nudgeLeft", &["сдвинь клип влево", "move clip left"]),
     ("timeline.nudgeRight", &["сдвинь клип вправо", "move clip right"]),
     ("timeline.nudgeUp", &["перемести клип на дорожку выше", "move clip up"]),
@@ -209,7 +251,13 @@ pub(super) fn parse(text: &str) -> Option<Intent> {
     if matches!(normalized.as_str(), "вы дели все" | "вы дели все клипы") {
         return Some(Intent::new("edit.selectAll", json!({})));
     }
-    conversation::parse(text)
+    conversation::parse(text).or_else(|| {
+        // Only a complete, unambiguous name may omit the verb. Never apply
+        // such a short request implicitly to whatever is under the playhead.
+        let mut intent = effect_reply(text)?;
+        intent.params["selected"] = json!(true);
+        Some(intent)
+    })
 }
 fn parse_single(text: &str) -> Option<Intent> {
     if text.chars().count() > 512 || text.chars().zip(text.chars().skip(1)).any(|(a, b)| matches!(a, '-' | '−') && b.is_ascii_digit()) {

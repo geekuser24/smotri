@@ -6,7 +6,9 @@ use web_time::Instant;
 
 pub enum Event {
     Ready,
-    Interpretation(Result<String, String>),
+    Activity,
+    Partial(String),
+    Interpretation(Result<Option<String>, String>),
     SpeechFinished(Result<(), String>),
     Transcript(String, Instant),
     Error(String),
@@ -22,8 +24,14 @@ pub trait VoiceHost {
     fn installation(&mut self) -> Option<Result<u8, String>> {
         None
     }
-    fn interpret(&mut self, _text: &str) -> Result<(), String> {
-        Err("OpenAI requires the desktop app".into())
+    fn has_interpreter_key(&self, _provider: &str) -> bool {
+        false
+    }
+    fn save_interpreter_key(&mut self, _provider: &str, _value: &str) -> Result<(), String> {
+        Err("Voice control requires the desktop app".into())
+    }
+    fn interpret(&mut self, _provider: &str, _text: &str) -> Result<(), String> {
+        Err("Voice control requires the desktop app".into())
     }
     fn has_key(&self) -> bool;
     fn save_key(&mut self, key: &str) -> Result<(), String>;
@@ -42,6 +50,9 @@ pub struct Jarvis {
     pub active: bool,
     pub ready: bool,
     key: String,
+    gemini_key: String,
+    grok_key: String,
+    monitor: monitor::Monitor,
     command_search: String,
     probe: String,
     config: filmcraft_engine::settings::JarvisPrefs,
@@ -49,6 +60,7 @@ pub struct Jarvis {
     install_message: String,
     install_model: String,
     unmatched: Option<String>,
+    last_ask: Option<(String, Instant)>,
     approval: Option<review::Approval>,
     thinking: Option<review::Context>,
     pub feedback: String,
@@ -73,6 +85,7 @@ impl Jarvis {
         if let Some(host) = self.host.as_mut() {
             host.stop();
         }
+        self.monitor = monitor::Monitor::default();
         self.active = false;
         self.ready = false;
         self.armed = None;
@@ -80,6 +93,7 @@ impl Jarvis {
         self.approval = None;
         self.thinking = None;
         self.unmatched = None;
+        self.last_ask = None;
         self.speaking = false;
     }
     pub fn toggle(&mut self, prefs: &filmcraft_engine::settings::JarvisPrefs) {
@@ -106,6 +120,8 @@ impl Jarvis {
     }
 }
 
+mod monitor;
+pub(crate) use monitor::draw_feedback;
 mod dialogue;
 mod options;
 pub(crate) use options::batch_settings;
@@ -241,7 +257,8 @@ fn addressed(text: &str) -> Option<String> {
 }
 fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
     j.unmatched = None;
-    if !j.active || text.chars().count() > 512 {
+    if !j.active || text.chars().count() > 512 || review::sensitive(text) {
+        j.armed = None;
         return None;
     }
     let clean = dialogue::without_question_echo(text);
@@ -250,6 +267,7 @@ fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
         return None;
     }
     if let Some(reply) = dialogue::reply(j, text, at) {
+        j.monitor.heard(text);
         return reply;
     }
     // Delayed choice replies are safe only because apply_choice validates the captured context.
@@ -260,6 +278,8 @@ fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
     let phrase = if let Some(rest) = wake(&j.config.wake_name, text) {
         j.armed = None;
         if rest.is_empty() {
+            j.monitor.heard(text);
+            j.feedback = i18n::t("Listening").into();
             j.armed = Some(at);
             return None;
         }
@@ -269,18 +289,17 @@ fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
     } else {
         return None;
     };
+    j.monitor.heard(text);
     let result = parse(&phrase);
-    if result.is_none() && j.config.interpret {
+    if result.is_none() && j.config.interpret && review::eligible(&phrase) {
         j.unmatched = Some(phrase);
     }
-    j.feedback = format!(
-        "{text} — {}",
-        i18n::t(if result.is_some() {
-            "Command recognized"
-        } else {
-            "I could not parse the whole request. Nothing changed. Specify the clip, action and numeric value."
-        })
-    );
+    j.feedback = i18n::t(if result.is_some() {
+        "Command recognized"
+    } else {
+        "I could not parse the whole request. Nothing changed. Specify the clip, action and numeric value."
+    })
+    .to_owned();
     result
 }
 pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
@@ -291,9 +310,17 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if app.jarvis.active {
         ctx.request_repaint_after(Duration::from_millis(50));
         review::show(app, ctx);
+        dialogue::expire_effect(&mut app.jarvis);
         for _ in 0..8 {
             let event = app.jarvis.host.as_mut().and_then(|h| h.poll());
             match event {
+                Some(Event::Activity | Event::Partial(_))
+                    if !app.jarvis.ready
+                        || app.jarvis.speaking
+                        || app.soundpad.previewing
+                        || app.soundpad.preview_tail.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) => {}
+                Some(Event::Activity) => app.jarvis.monitor.pulse(),
+                Some(Event::Partial(text)) => app.jarvis.monitor.draft(&text),
                 Some(Event::Interpretation(result)) => review::receive(app, result),
                 Some(Event::Ready) => {
                     app.jarvis.ready = true;
@@ -316,6 +343,7 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     break;
                 }
                 Some(Event::Transcript(text, at)) => {
+                    app.jarvis.monitor.clear_draft();
                     // External sound previews are untrusted audio, not editing instructions.
                     // Keep stop available, but ignore other speech until the preview tail clears.
                     if (app.soundpad.previewing || app.soundpad.preview_tail.is_some_and(|t| t.elapsed() < Duration::from_secs(3)))
@@ -337,16 +365,19 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                         }
                         let result = execute(app, ctx, &intent);
                         if let Err(e) = result {
-                            app.jarvis.feedback = format!("{text} — {e}");
-                        } else if intent.id != "jarvis.askShake" {
-                            app.jarvis.feedback = format!("{text} — {}", i18n::t("Command executed"));
+                            app.jarvis.feedback = i18n::t(&e).to_owned();
+                        } else if !matches!(intent.id, "jarvis.askShake" | "jarvis.askEffect" | "jarvis.choose") {
+                            app.jarvis.feedback = review::executed(&intent);
                         }
                     }
                     if let Some(phrase) = app.jarvis.unmatched.take()
-                        && app.ui.settings.is_none()
-                        && app.dialog.is_none()
+                        && !dialog_open(app)
+                        && !ctx.egui_wants_keyboard_input()
                     {
                         review::ask(app, &phrase);
+                    }
+                    if app.jarvis.monitor.needs_reply() {
+                        app.jarvis.monitor.answer(&app.jarvis.feedback);
                     }
                     if app.jarvis.feedback != previous_feedback {
                         app.status(app.jarvis.feedback.clone());
@@ -363,8 +394,8 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 }
 
-fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Result<serde_json::Value, String> {
-    if (app.native_dialog.is_some()
+fn dialog_open(app: &FilmcraftApp) -> bool {
+    app.native_dialog.is_some()
         || app.dialog.is_some()
         || app.ui.settings.is_some()
         || app.ui.clip_dialog.is_some()
@@ -376,9 +407,10 @@ fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Resu
         || app.ui.workspace_dialog.is_some()
         || app.ui.guide_dialog.is_some()
         || app.ui.text_props_dialog.is_some()
-        || app.ui.edit_cameras.is_some())
-        && !matches!(intent.id, "jarvis.stop" | "jarvis.pause" | "jarvis.cancel")
-    {
+        || app.ui.edit_cameras.is_some()
+}
+fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Result<serde_json::Value, String> {
+    if dialog_open(app) && !matches!(intent.id, "jarvis.stop" | "jarvis.pause" | "jarvis.cancel") {
         return Err(i18n::t("Close the dialog before using editor voice commands").into());
     }
     if matches!(intent.id, "file.newProject" | "file.openDemoProject") && app.session.is_dirty() {
@@ -400,6 +432,7 @@ fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Resu
             workflows::execute(app, id, &intent.params)
         }
         "edit.rippleDelete" => app.session.execute("voice.rippleDelete", intent.params.clone()).map_err(|e| e.to_string()),
+        "jarvis.askEffect" => dialogue::ask_effect(app, intent),
         "jarvis.askShake" => dialogue::ask_shake(app, intent),
         "jarvis.choose" => dialogue::apply_choice(app, ctx, intent),
         "jarvis.cancel" => {
@@ -447,17 +480,27 @@ fn execute(app: &mut FilmcraftApp, ctx: &egui::Context, intent: &Intent) -> Resu
 
 impl Jarvis {
     pub fn clear_key_draft(&mut self) {
+        self.gemini_key.clear();
+        self.grok_key.clear();
         self.key.clear();
     }
     pub fn apply_key_draft(&mut self) -> Result<(), String> {
-        if self.key.trim().is_empty() {
+        if self.key.trim().is_empty() && self.gemini_key.trim().is_empty() && self.grok_key.trim().is_empty() {
             return Ok(());
         }
         if self.active {
             return Err(i18n::t("Turn Jarvis off before changing the API key").into());
         }
-        self.host.as_mut().ok_or_else(|| i18n::t("Voice control requires the desktop app").to_string())?.save_key(self.key.trim())?;
-        self.key.clear();
+        let host = self.host.as_mut().ok_or_else(|| i18n::t("Voice control requires the desktop app").to_string())?;
+        if !self.key.trim().is_empty() {
+            host.save_key(self.key.trim())?;
+        }
+        for (provider, key) in [("gemini", &self.gemini_key), ("grok", &self.grok_key)] {
+            if !key.trim().is_empty() {
+                host.save_interpreter_key(provider, key.trim())?;
+            }
+        }
+        self.clear_key_draft();
         self.feedback = i18n::t("API key saved").into();
         Ok(())
     }
@@ -698,11 +741,13 @@ mod tests {
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
         crate::panels::settings::open(&mut app, "jarvis").unwrap();
         app.jarvis.key = "secret-draft-for-test".into();
+        app.jarvis.gemini_key = "secret-draft-for-test-google".into();
+        app.jarvis.grok_key = "secret-draft-for-test-xai".into();
         let serialized = serde_json::to_string(&app.ui.settings).unwrap();
         assert!(!serialized.contains("secret-draft-for-test"));
         assert_eq!(app.ui.settings.as_ref().unwrap().page, "jarvis");
         app.jarvis.clear_key_draft();
-        assert!(app.jarvis.key.is_empty());
+        assert!(app.jarvis.key.is_empty() && app.jarvis.gemini_key.is_empty() && app.jarvis.grok_key.is_empty());
         assert!(app.jarvis.apply_key_draft().is_ok());
     }
 }
@@ -877,6 +922,7 @@ mod workflow_tests {
 
 pub(crate) fn clarification_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let id = match id {
+        "jarvis.askEffect" => "jarvis.askEffect",
         "jarvis.askShake" => "jarvis.askShake",
         "jarvis.choose" => "jarvis.choose",
         _ => return Err("Unknown clarification command".into()),

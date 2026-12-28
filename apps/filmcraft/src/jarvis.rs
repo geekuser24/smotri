@@ -20,7 +20,8 @@ pub struct NativeVoice {
     provider: String,
     wake_name: String,
     install: Option<Receiver<Result<u8, String>>>,
-    thinking: Option<Receiver<Result<String, String>>>,
+    thinking: Option<Receiver<Result<Option<String>, String>>>,
+    preview: audio::Preview,
     stop: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<TcpStream>>>,
     events: Option<Receiver<Event>>,
@@ -35,6 +36,7 @@ impl NativeVoice {
             wake_name: String::new(),
             install: None,
             thinking: None,
+            preview: audio::Preview::default(),
             key: saved.or_else(|| std::env::var("ELEVENLABS_API_KEY").ok()).unwrap_or_default(),
             stop: Arc::new(AtomicBool::new(true)),
             socket: Arc::default(),
@@ -95,16 +97,24 @@ impl VoiceHost for NativeVoice {
         }
         Some(e)
     }
-    fn interpret(&mut self, text: &str) -> Result<(), String> {
+    fn has_interpreter_key(&self, provider: &str) -> bool {
+        crate::credentials::interpreter_key(provider).is_some()
+    }
+    fn save_interpreter_key(&mut self, provider: &str, value: &str) -> Result<(), String> {
+        crate::credentials::save_interpreter_key(provider, value)
+    }
+    fn interpret(&mut self, provider: &str, text: &str) -> Result<(), String> {
+        let provider = provider.to_string();
         if self.thinking.is_some() {
-            return Err("Waiting for OpenAI".into());
+            return Err("Waiting for interpretation".into());
         }
         let text = text.to_string();
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("Jarvis phrase".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| interpret::interpret(&text)).unwrap_or_else(|_| Err("Could not interpret the phrase".into()));
+                let result =
+                    std::panic::catch_unwind(|| interpret::interpret(&provider, &text)).unwrap_or_else(|_| Err("Could not interpret the phrase".into()));
                 let _ = tx.try_send(result);
             })
             .map_err(|_| "Could not start interpretation")?;
@@ -137,12 +147,13 @@ impl VoiceHost for NativeVoice {
         self.socket = Arc::default();
         let stop = self.stop.clone();
         let socket = self.socket.clone();
+        let preview = self.preview.clone();
 
         let (tx, rx) = mpsc::sync_channel(16);
         std::thread::Builder::new()
             .name("Jarvis Scribe".into())
             .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&provider, &wake_name, key, &stop, &socket, &tx)));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&provider, &wake_name, key, &stop, &socket, &tx, &preview)));
                 if !stop.load(Ordering::Acquire) {
                     let error = match outcome {
                         Ok(Err(e)) => e,
@@ -158,6 +169,7 @@ impl VoiceHost for NativeVoice {
         Ok(())
     }
     fn stop(&mut self) {
+        self.preview = audio::Preview::default();
         self.thinking = None;
         self.speech_cancel.store(true, Ordering::Release);
         self.speech = None;
@@ -199,7 +211,7 @@ impl VoiceHost for NativeVoice {
         if let Some(rx) = self.thinking.as_ref() {
             let result = match rx.try_recv() {
                 Ok(v) => Some(v),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("OpenAI worker disconnected".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Interpretation worker disconnected".into())),
                 Err(_) => None,
             };
             if let Some(v) = result {
@@ -239,7 +251,7 @@ impl NativeVoice {
                 self.events = None;
                 Some(Event::Error("Voice connection closed; click Jarvis to reconnect".into()))
             }
-            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Empty) => self.preview.poll(),
         }
     }
 }
@@ -311,6 +323,7 @@ fn run(
     stop: &Arc<AtomicBool>,
     socket_slot: &Arc<Mutex<Option<TcpStream>>>,
     events: &SyncSender<Event>,
+    preview: &audio::Preview,
 ) -> Result<(), String> {
     // The capture device is opened only after an explicit toggle, never during app initialization.
     let host = cpal::default_host();
@@ -334,7 +347,7 @@ fn run(
     let config: cpal::StreamConfig = supported.into();
     let _ = rustls_rustcrypto::provider().install_default();
     if !matches!(provider, "live" | "eleven") {
-        return audio::phrases(&device, &config, format, stop, events, audio::Source { provider, key: &key, wake_name });
+        return audio::phrases(&device, &config, format, stop, events, audio::Source { provider, key: &key, wake_name }, preview);
     }
     let live = provider == "live";
     let domain = if live { "api.openai.com" } else { "api.elevenlabs.io" };
@@ -406,6 +419,7 @@ fn run(
                 return Ok(());
             }
             last_audio = Instant::now();
+            preview.observe(&audio);
             let (msg, commit) = if live {
                 let Some(packet) = turns.detector.push(audio::convert(&audio, rate, 24000)?)? else { continue };
                 (serde_json::json!({"type":"input_audio_buffer.append","audio":base64::engine::general_purpose::STANDARD.encode(packet.audio)}), packet.end)
@@ -431,7 +445,7 @@ fn run(
             Ok(Message::Text(text)) => {
                 let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "Invalid speech response")?;
                 let kind = if live {
-                    turns.receive(&value, events)?;
+                    turns.receive(&value, events, preview)?;
                     if value["type"] != "session.updated" {
                         continue;
                     }
@@ -453,7 +467,9 @@ fn run(
                         last_audio = Instant::now();
                         events.try_send(Event::Ready).map_err(|_| "Jarvis event queue unavailable")?;
                     }
+                    "partial_transcript" => preview.partial(value["text"].as_str().unwrap_or_default()),
                     "committed_transcript" => {
+                        preview.clear();
                         if let Some(text) = value.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty() && t.len() <= 2048) {
                             events.try_send(Event::Transcript(text.into(), Instant::now())).map_err(|_| "Jarvis event queue overflowed")?;
                         }
@@ -487,6 +503,7 @@ mod tests {
             wake_name: String::new(),
             install: None,
             thinking: None,
+            preview: audio::Preview::default(),
             key: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             socket: Arc::default(),

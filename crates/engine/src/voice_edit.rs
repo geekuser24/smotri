@@ -141,20 +141,51 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     }
     Ok(json!({"clips":ids}))
 }
+fn effect_targets(s: &Session, p: &Value, effect: &str) -> Result<Vec<ClipId>> {
+    let def = find_effect(effect).ok_or_else(|| err("unknown effect"))?;
+    let audio = def.kind == EffectKind::Audio;
+    let ids = targets(s, p, !audio)?;
+    if !audio {
+        return Ok(ids);
+    }
+    let audio_ids = crate::commands::audio_effect_targets(s, &ids);
+    if audio_ids.is_empty() {
+        return Err(err("select an audio clip or linked video"));
+    }
+    Ok(audio_ids)
+}
 fn effect(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(selected) = p.get("selected")
+        && (selected != true || p.get("target").is_some() || s.state.selection.is_empty())
+    {
+        return Err(err("Select clips first"));
+    }
     let id = p.get("effect").and_then(Value::as_str).ok_or_else(|| err("name an effect"))?;
-    let def = find_effect(id).ok_or_else(|| err("unknown effect"))?;
-    let ids = targets(s, p, def.kind != EffectKind::Audio)?;
+    let ids = effect_targets(s, p, id)?;
     editable(s, &ids)?;
-    s.execute("effects.apply", json!({"clips":ids,"effect":id}))
+    let def = find_effect(id).ok_or_else(|| err("unknown effect"))?;
+    if def.intrinsic {
+        return select_effect(s, p);
+    }
+    let result = s.execute("effects.apply", json!({"clips":ids,"effect":id}))?;
+    // Follow-up settings should refer to the newly inserted instance even
+    // when an earlier instance of the same effect already exists.
+    if let [clip] = ids.as_slice()
+        && let Some((_, c)) = s.active_sequence().and_then(|q| q.find_item(*clip))
+        && let Some(index) = c.effects.iter().rposition(|e| e.effect == id)
+    {
+        s.state.selected_effect = crate::EffectSel::of(*clip, &c.effects, index);
+        s.state.selected_mask = None;
+    }
+    Ok(result)
 }
 fn select_effect(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = targets(s, p, false)?;
-    if ids.len() != 1 {
-        return Err(err("Select one clip to select its effect"));
-    }
     let effect = p.get("effect").and_then(Value::as_str).ok_or_else(|| err("Name an effect"))?;
-    s.execute("effects.select", json!({"clip":ids[0],"effect":effect}))
+    let ids = effect_targets(s, p, effect)?;
+    let [clip] = ids.as_slice() else {
+        return Err(err("Select one clip to select its effect"));
+    };
+    s.execute("effects.select", json!({"clip":clip,"effect":effect}))
 }
 fn parameter(s: &mut Session, p: &Value) -> Result<Value> {
     let effect = p.get("effect").and_then(Value::as_str);
@@ -164,7 +195,8 @@ fn parameter(s: &mut Session, p: &Value) -> Result<Value> {
     if !matches!(op, "set" | "add" | "percent") {
         return Err(err("invalid parameter operation"));
     }
-    let ids = targets(s, p, effect.and_then(find_effect).is_none_or(|e| e.kind != EffectKind::Audio))?;
+    let effect_id = effect.or_else(|| s.state.selected_effect.as_ref().map(|e| e.effect.as_str())).ok_or_else(|| err("select an effect or name it"))?;
+    let ids = effect_targets(s, p, effect_id)?;
     editable(s, &ids)?;
     s.edit_group("Voice: change effect parameter", |s| {
         for clip in &ids {
@@ -499,11 +531,63 @@ fn fill_slot(s: &mut Session, p: &Value, vacancy: Slot) -> Result<Value> {
     Ok(result)
 }
 
+/// A relative move always needs a real selection or an explicit source. Keep
+/// linked sound in sync, and unlike dragging, never overwrite a neighbouring clip.
+fn move_clip(s: &mut Session, p: &Value) -> Result<Value> {
+    let o = p.as_object().ok_or_else(|| err("invalid move parameters"))?;
+    if o.keys().any(|k| !matches!(k.as_str(), "target" | "frames" | "seconds"))
+        || (p.get("target").is_none() && s.state.selection.is_empty())
+        || p.get("target").is_some_and(|t| !["ordinal", "name", "atPlayhead"].iter().any(|k| t.get(*k).is_some()))
+    {
+        return Err(err("select a clip or identify it by number before moving it"));
+    }
+    let rate = s.sequence_rate();
+    let delta = match (p.get("frames"), p.get("seconds")) {
+        (Some(n), None) => rate.tick_of(n.as_i64().filter(|n| (1..=100_000).contains(&n.unsigned_abs())).ok_or_else(|| err("invalid frame offset"))?),
+        (None, Some(n)) => {
+            rate.snap_nearest(Tick::from_seconds_f64(n.as_f64().filter(|n| n.is_finite() && n.abs() <= 86_400.).ok_or_else(|| err("invalid time offset"))?))
+        }
+        _ => return Err(err("specify one offset in frames or seconds")),
+    };
+    if delta == Tick::ZERO {
+        return Err(err("move by at least one frame"));
+    }
+    let ids = targets(s, p, false)?;
+    if ids.len() > 1024 {
+        return Err(err("select fewer clips to move"));
+    }
+    editable(s, &ids)?;
+    let group = linked_targets(s, &ids)?;
+    if group.is_empty() || group.len() > 2048 {
+        return Err(err("invalid linked selection size"));
+    }
+    let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let mut moves = Vec::new();
+    for id in group {
+        let (track, c) = q.find_item(id).ok_or_else(|| err("missing clip"))?;
+        let start = c
+            .start
+            .0
+            .checked_add(delta.0)
+            .filter(|n| *n >= 0 && n.checked_add(c.duration.0).is_some())
+            .ok_or_else(|| err("the move would leave the timeline"))?;
+        moves.push(json!({"clip":id,"track":track,"time":start}));
+    }
+    voice_transaction(s, "Voice: move clips", |s| {
+        let result = s.execute("timeline.move", json!({"moves":moves,"linked":false,"insert":false}))?;
+        if result.get("overwritten").and_then(Value::as_array).is_none_or(|v| !v.is_empty()) {
+            return Err(err("the move would overwrite another clip"));
+        }
+        Ok(result)
+    })
+}
+
 /// Only synchronous project/state operations may enter an atomic spoken chain.
 pub fn plan_command_allowed(id: &str) -> bool {
     matches!(
         id,
         "voice.selectClip"
+            | "voice.moveClip"
             | "voice.deleteClip"
             | "voice.shakerHit"
             | "voice.selectEffect"
@@ -739,7 +823,7 @@ fn split_half(s: &mut Session, p: &Value) -> Result<Value> {
 }
 pub fn commands() -> Vec<CommandSpec> {
     type Run = fn(&mut Session, &Value) -> Result<Value>;
-    [("voice.deleteClip","Voice Delete Clip",delete_clip as Run),("voice.shakerHit","Shaker Hit",shaker_hit as Run),("voice.duration","Voice Clip Duration",duration as Run),("voice.reorder","Voice Reorder Clips",reorder as Run),("voice.adjustmentLayer","Voice Adjustment Layer",adjustment as Run),("voice.plan","Voice Command Chain",plan as Run),("voice.splitHalf","Voice Split Clip in Half",split_half as Run),("voice.rippleDelete","Voice Ripple Delete",ripple_delete as Run),("voice.selectClip","Voice Select Clip",select as Run),("voice.selectEffect","Voice Select Effect",select_effect as Run),("voice.effect","Voice Apply Effect",effect as Run),("voice.parameter","Voice Effect Parameter",parameter as Run),("voice.shake","Voice Shake Preset",shake as Run)].into_iter().map(|(id,label,run)|CommandSpec{id,label,menu:&[],shortcut:None,params:if id == "voice.plan" {r#"{"steps":[{"id":str,"params":object}]} (ordinals refer to original clips; reorder position "deleted" fills the last vacated slot)"#} else if id == "voice.deleteClip" {r#"{"target":object|"selected":true,"ripple":bool?}"#} else {r#"{"target":{"kind":"video|audio","track":1,"ordinal":1,"name":str}?,"effect":str?,"param":str?,"value":any?,"op":"set|add|percent"?,"preset":"hit|edit|handheld"?,"placement":"clip|layer"?,"seconds":number?,"position":integer?}"#},enabled:has_seq,run,journal:true}).collect()
+    [("voice.moveClip","Voice Move Clip",move_clip as Run),("voice.deleteClip","Voice Delete Clip",delete_clip as Run),("voice.shakerHit","Shaker Hit",shaker_hit as Run),("voice.duration","Voice Clip Duration",duration as Run),("voice.reorder","Voice Reorder Clips",reorder as Run),("voice.adjustmentLayer","Voice Adjustment Layer",adjustment as Run),("voice.plan","Voice Command Chain",plan as Run),("voice.splitHalf","Voice Split Clip in Half",split_half as Run),("voice.rippleDelete","Voice Ripple Delete",ripple_delete as Run),("voice.selectClip","Voice Select Clip",select as Run),("voice.selectEffect","Voice Select Effect",select_effect as Run),("voice.effect","Voice Apply Effect",effect as Run),("voice.parameter","Voice Effect Parameter",parameter as Run),("voice.shake","Voice Shake Preset",shake as Run)].into_iter().map(|(id,label,run)|CommandSpec{id,label,menu:&[],shortcut:None,params:if id == "voice.plan" {r#"{"steps":[{"id":str,"params":object}]} (ordinals refer to original clips; reorder position "deleted" fills the last vacated slot)"#} else if id == "voice.moveClip" {r#"{"target":object?,"frames":integer|"seconds":number} (signed relative offset)"#} else if id == "voice.deleteClip" {r#"{"target":object|"selected":true,"ripple":bool?}"#} else {r#"{"target":{"kind":"video|audio","track":1,"ordinal":1,"name":str}?,"effect":str?,"param":str?,"value":any?,"op":"set|add|percent"?,"preset":"hit|edit|handheld"?,"placement":"clip|layer"?,"seconds":number?,"position":integer?}"#},enabled:has_seq,run,journal:true}).collect()
 }
 
 #[cfg(test)]
@@ -750,6 +834,39 @@ mod tests {
         s.execute("file.openDemoProject", json!({})).unwrap();
         s
     }
+    #[test]
+    fn jarvis_relative_move_checks_neighbors_audio_and_undo() {
+        let mut s = demo();
+        let q = s.active_sequence().unwrap();
+        let last = q.video_tracks[0].items.last().unwrap();
+        let group = linked_targets(&s, &[last.id]).unwrap();
+        let starts: Vec<_> = group.iter().map(|id| (*id, q.find_item(*id).unwrap().1.start)).collect();
+        let before = s.project.clone();
+        let target = json!({"ordinal":q.video_tracks[0].items.len(),"track":1});
+        s.execute("voice.moveClip", json!({"target":target,"frames":13})).unwrap();
+        for (id, old) in starts {
+            assert_eq!(s.active_sequence().unwrap().find_item(id).unwrap().1.start, old + s.sequence_rate().tick_of(13));
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.project, before);
+        for bad in [
+            json!({"frames":i64::MIN}),
+            json!({"frames":0}),
+            json!({"seconds":0.0}),
+            json!({"frames":3,"seconds":2}),
+            json!({"frames":"3"}),
+            json!({"seconds":100_000}),
+            json!({"frames":3,"target":{}}),
+            json!({"frames":4,"target":{"ordinal":0}}),
+            json!({"target":{"ordinal":1},"frames":-1}),
+            json!({"target":{"ordinal":1},"frames":1}),
+            json!({"target":target,"seconds":2.5,"insert":true}),
+        ] {
+            assert!(s.execute("voice.moveClip", bad.clone()).is_err(), "{bad}");
+            assert_eq!(s.project, before);
+        }
+    }
+
     #[test]
     fn jarvis_navigation_cannot_retarget_a_spoken_selection() {
         let mut s = demo();

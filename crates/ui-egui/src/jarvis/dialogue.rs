@@ -12,6 +12,7 @@ pub(super) struct Pending {
     selection: Vec<ClipId>,
     playhead: Tick,
     choices: Vec<Intent>,
+    effect_prompt: Option<Instant>,
 }
 // The spoken question contains neither wake word, choice names nor numbers.
 // Remove its exact normalized echo, also when Scribe merges it with the user's reply.
@@ -70,8 +71,15 @@ fn choice(text: &str) -> Option<usize> {
         _ => None,
     }
 }
+pub(super) fn expire_effect(j: &mut Jarvis) {
+    if j.pending.as_ref().and_then(|p| p.effect_prompt).is_some_and(|start| start.elapsed() > Duration::from_secs(30)) {
+        j.pending = None;
+        j.feedback = i18n::t("Choice cancelled").into();
+    }
+}
+
 /// `Some(None)` consumed an unaddressed reply; `None` lets a new addressed command through.
-pub(super) fn reply(j: &mut Jarvis, text: &str, _at: Instant) -> Option<Option<Intent>> {
+pub(super) fn reply(j: &mut Jarvis, text: &str, at: Instant) -> Option<Option<Intent>> {
     let p = j.pending.as_ref()?;
     let addressed = super::wake(&j.config.wake_name, text);
     let phrase = addressed.as_deref().unwrap_or(text);
@@ -79,6 +87,28 @@ pub(super) fn reply(j: &mut Jarvis, text: &str, _at: Instant) -> Option<Option<I
         j.pending = None;
         j.cancel_speech();
         j.feedback = i18n::t("Choice cancelled").into();
+        return Some(None);
+    }
+    if let Some(start) = p.effect_prompt {
+        if start.elapsed() > Duration::from_secs(30)
+            || at < start
+            || at.elapsed() > Duration::from_secs(3)
+            || at.saturating_duration_since(start) > Duration::from_secs(30)
+        {
+            j.pending = None;
+            j.feedback = i18n::t("Choice cancelled").into();
+            return if addressed.is_some() && at >= start { None } else { Some(None) };
+        }
+        if let Some(effect) = grammar::effect_reply(phrase) {
+            let question = j.pending.as_mut()?;
+            question.choices = vec![effect];
+            return Some(Some(Intent { id: "jarvis.choose", params: json!({"choice":0}) }));
+        }
+        if addressed.is_some() {
+            j.pending = None;
+            return None;
+        }
+        j.feedback = p.prompt.clone();
         return Some(None);
     }
     if let Some(i) = choice(phrase) {
@@ -106,6 +136,35 @@ pub(super) fn reply(j: &mut Jarvis, text: &str, _at: Instant) -> Option<Option<I
     j.feedback = p.prompt.clone();
     Some(None)
 }
+pub(super) fn ask_effect(app: &mut FilmcraftApp, _: &Intent) -> Result<serde_json::Value, String> {
+    let russian = i18n::current() == i18n::Language::Ru;
+    if !app.jarvis.active || app.session.state.selection.is_empty() {
+        return Err(if russian {
+            "Включи Джарвиса и выдели клип для эффекта."
+        } else {
+            "Enable Jarvis and select a clip for the effect."
+        }
+        .into());
+    }
+    let prompt = if russian {
+        "Какой эффект добавить? Назови эффект или скажи «отмена»."
+    } else {
+        "Which effect? Say its name or say “cancel”."
+    };
+    app.jarvis.pending = Some(Pending {
+        prompt: prompt.into(),
+        project: app.session.project.clone(),
+        sequence: app.session.state.active_sequence,
+        selection: app.session.state.selection.clone(),
+        playhead: app.session.playhead(),
+        effect_prompt: Some(Instant::now()),
+        choices: Vec::new(),
+    });
+    app.jarvis.feedback = prompt.into();
+    app.jarvis.armed = None;
+    Ok(serde_json::Value::Null)
+}
+
 pub(super) fn ask_shake(app: &mut FilmcraftApp, intent: &Intent) -> Result<serde_json::Value, String> {
     if !app.jarvis.active {
         return Err("Turn on Jarvis before asking for a spoken choice".into());
@@ -132,6 +191,7 @@ pub(super) fn ask_shake(app: &mut FilmcraftApp, intent: &Intent) -> Result<serde
         sequence: app.session.state.active_sequence,
         selection: app.session.state.selection.clone(),
         playhead: app.session.playhead(),
+        effect_prompt: None,
         choices,
     });
     app.jarvis.feedback = prompt.into();
@@ -159,18 +219,29 @@ pub(super) fn apply_choice(app: &mut FilmcraftApp, ctx: &egui::Context, intent: 
         || p.sequence != app.session.state.active_sequence
         || p.selection != app.session.state.selection
         || p.playhead != app.session.playhead()
+        || p.effect_prompt.is_some_and(|start| start.elapsed() > Duration::from_secs(30))
     {
         return Err(i18n::t("The clip or playhead changed. Ask Jarvis again.").into());
     }
     let i = intent.params.get("choice").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()).ok_or("Invalid choice")?;
     let chosen = p.choices.get(i).ok_or("Invalid choice")?;
-    super::execute(app, ctx, chosen)
+    let result = super::execute(app, ctx, chosen)?;
+    app.jarvis.feedback = super::review::executed(chosen);
+    Ok(result)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn pending() -> Pending {
-        Pending { prompt: "choose".into(), project: Arc::new(Project::new("test")), sequence: None, selection: vec![], playhead: Tick::ZERO, choices: vec![] }
+        Pending {
+            prompt: "choose".into(),
+            project: Arc::new(Project::new("test")),
+            sequence: None,
+            selection: vec![],
+            playhead: Tick::ZERO,
+            effect_prompt: None,
+            choices: vec![],
+        }
     }
     struct DialogueHost(std::collections::VecDeque<Event>);
     impl VoiceHost for DialogueHost {
@@ -192,6 +263,43 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn jarvis_follow_up_effect_name_is_exact_and_bound_to_selection() {
+        let mut session = filmcraft_engine::Session::default();
+        session.execute("file.openDemoProject", json!({})).unwrap();
+        session.execute("voice.selectClip", json!({"target":{"ordinal":2}})).unwrap();
+        let mut app = FilmcraftApp::new(session);
+        app.jarvis.active = true;
+        let before = app.session.project.clone();
+        let ctx = egui::Context::default();
+        let ask = super::super::parse("накинь эффект").unwrap();
+        assert_eq!(ask.id, "jarvis.askEffect");
+        ask_effect(&mut app, &ask).unwrap();
+        for bad in ["удали", "инверсия и удали", "не добавляй шейкер", "invert on clip 4", "motion"] {
+            assert!(final_command(&mut app.jarvis, bad, Instant::now()).is_none());
+            assert!(app.jarvis.awaiting_choice());
+        }
+        assert!(final_command(&mut app.jarvis, "invert", Instant::now() - Duration::from_secs(5)).is_none());
+        assert!(!app.jarvis.awaiting_choice());
+        ask_effect(&mut app, &ask).unwrap();
+        assert!(final_command(&mut app.jarvis, "invert", Instant::now() + Duration::from_secs(31)).is_none());
+        assert!(!app.jarvis.awaiting_choice());
+        ask_effect(&mut app, &ask).unwrap();
+        let choice = final_command(&mut app.jarvis, "размытие по гауссу", Instant::now()).unwrap();
+        assert_eq!(choice.id, "jarvis.choose");
+        apply_choice(&mut app, &ctx, &choice).unwrap();
+        assert_eq!(app.session.state.selected_effect.as_ref().unwrap().effect, "gaussian_blur");
+        assert_ne!(app.session.project, before);
+        assert!(apply_choice(&mut app, &ctx, &choice).is_err());
+        app.session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.project, before);
+        ask_effect(&mut app, &ask).unwrap();
+        let choice = final_command(&mut app.jarvis, "invert colors", Instant::now()).unwrap();
+        app.session.execute("voice.selectClip", json!({"target":{"ordinal":1}})).unwrap();
+        assert!(apply_choice(&mut app, &ctx, &choice).is_err());
+        assert_eq!(app.session.project, before);
+    }
+
     #[test]
     fn barge_in_ignores_echo_and_applies_reply_before_speech_finishes() {
         for answer in ["E1", "Какую тряску добавить? Давай второй", "Which shake would you like? three"] {

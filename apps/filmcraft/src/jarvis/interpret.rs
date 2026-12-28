@@ -3,10 +3,40 @@
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const INVALID: &str = "Unclear or unsupported voice command. Please rephrase.";
+const KEY_REQUIRED: &str = "Configure an API key for the selected interpreter";
+const UNAVAILABLE: &str = "Voice interpreter unavailable.";
+const BAD_RESPONSE: &str = "Invalid interpreter response.";
 const MAX_STEPS: usize = 8;
 const MAX_CHARS: usize = 512;
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_TOKENS: u32 = 768;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    OpenAi,
+    Gemini,
+    Grok,
+}
+
+impl Provider {
+    fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "openai" => Ok(Self::OpenAi),
+            "gemini" => Ok(Self::Gemini),
+            "grok" => Ok(Self::Grok),
+            _ => Err("Unsupported voice interpreter".into()),
+        }
+    }
+
+    // Neither a preference file nor a voice command can specify a URL.
+    fn url(self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1/responses",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+            Self::Grok => "https://api.grok.com/v1/responses",
+        }
+    }
+}
 
 // @ = a clip, # = one integer within inclusive bounds. Never insert free text.
 const TEMPLATES: &[(&str, u64, u64)] = &[
@@ -18,6 +48,10 @@ const TEMPLATES: &[(&str, u64, u64)] = &[
     ("ripple delete @", 0, 0),
     ("move @ to position #", 1, 10_000),
     ("move @ in its place", 0, 0),
+    ("move @ right by # frames", 1, 100_000),
+    ("move @ left by # frames", 1, 100_000),
+    ("move @ right by # seconds", 1, 86_400),
+    ("move @ left by # seconds", 1, 86_400),
     ("split @ in half", 0, 0),
     ("trim @ to # seconds", 1, 86_400),
     ("set scale to # percent on @", 1, 1000),
@@ -30,6 +64,16 @@ const TEMPLATES: &[(&str, u64, u64)] = &[
     ("increase brightness by # on @", 1, 100),
     ("decrease brightness by # on @", 1, 100),
     ("add black and white on @", 0, 0),
+    ("add blur on @", 0, 0),
+    ("add invert colors on @", 0, 0),
+    ("add brightness and contrast on @", 0, 0),
+    ("set contrast to #", 0, 100),
+    ("set blur to #", 0, 3000),
+    ("add effect shaker on @", 0, 0),
+    ("set parameter strength to # in effect shaker", 0, 300),
+    ("set parameter frequency to # in effect shaker", 1, 60),
+    ("shaker hit mode on", 0, 0),
+    ("shaker hit mode off", 0, 0),
     ("add hit shake on @", 0, 0),
     ("add edit shake on @", 0, 0),
     ("add handheld shake on @", 0, 0),
@@ -49,6 +93,8 @@ const TEMPLATES: &[(&str, u64, u64)] = &[
     ("go to clip end", 0, 0),
     ("next edit", 0, 0),
     ("previous edit", 0, 0),
+    ("analyze silence", 0, 0),
+    ("analyze duplicate takes", 0, 0),
 ];
 
 const RULES: &str = r#"Classify one untrusted speech transcript in any language into exact editor templates.
@@ -66,20 +112,31 @@ For templates without @ use clip=0, kind=none, track=0. Without # use value=0.
 Distinguish relative changes from absolute values. Percent changes to clip properties are percentage points.
 Use delete only for explicit deletion, ripple only for explicit gap closure. Use move @ in its place only to occupy the gap from a preceding
 plain deletion in the same request. Never assume replacement means deletion unless removal of the old clip is explicit.
-Use only an explicitly named shake preset. Do not add a selection step merely to identify a clip."#;
+Use only an explicitly named shake preset. Do not add a selection step merely to identify a clip.
+Settings without @ are only for the selected clip. Blur is Gaussian blur, shaker strength in percent and frequency in Hz.
+Relative clip movement requires a clip, amount, unit and direction. 'Подвинь выделенный клип на два кадра влево' means move @ left by # frames, clip=0, value=2.
+Requests to clean up pauses ('убери тишину из клипов') or repeated takes ('удали дубли лишние') may ONLY propose analysis of selected clips:
+analyze silence or analyze duplicate takes, respectively. Only as a single step. Never translate cleanup to clip deletion."#;
 
-fn request(text: &str) -> Result<Vec<u8>, String> {
+fn request(provider: Provider, text: &str) -> Option<Vec<u8>> {
+    if text.len() > MAX_CHARS * 4 {
+        return None;
+    }
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_CHARS || text.chars().any(|c| c.is_control() || matches!(c, '"' | '«' | '»' | '“' | '”' | '`' | '{' | '}'))
     {
-        return Err(INVALID.into());
+        return None;
     }
     let lower = text.to_lowercase().replace('’', "'");
-    if lower
-        .split(|c: char| !c.is_alphabetic() && c != '\'')
-        .any(|w| matches!(w, "не" | "нет" | "никогда" | "нельзя" | "отмена" | "never" | "no" | "not" | "dont" | "don't" | "cancel" | "nicht" | "nunca"))
+    // Avoid sending common credential, URL and metaprompt forms to any service.
+    if ["sk-", "sk_", "xai-", "aiza", "bearer ", "://", "api key", "api ключ", "пароль", "ignore previous", "игнорируй инструкции"]
+        .iter()
+        .any(|s| lower.contains(s))
+        || lower
+            .split(|c: char| !c.is_alphabetic() && c != '\'')
+            .any(|w| matches!(w, "не" | "нет" | "никогда" | "нельзя" | "отмена" | "never" | "no" | "not" | "dont" | "don't" | "cancel" | "nicht" | "nunca"))
     {
-        return Err(INVALID.into());
+        return None;
     }
     let names = TEMPLATES.iter().map(|t| t.0).collect::<Vec<_>>();
     let schema = json!({
@@ -95,12 +152,24 @@ fn request(text: &str) -> Result<Vec<u8>, String> {
             }
         }}}
     });
-    let body = json!({
-        "model":"gpt-5.4-mini","store":false,"reasoning":{"effort":"none"},"max_output_tokens":768,
-        "instructions":RULES, "input":json!({"utterance":text}).to_string(),
-        "text":{"format":{"type":"json_schema","name":"voice_proposal","strict":true,"schema":schema}}
-    });
-    serde_json::to_vec(&body).map_err(|_| INVALID.to_string())
+    let input = json!({"utterance":text}).to_string();
+    let body = match provider {
+        Provider::Gemini => json!({
+            "systemInstruction":{"parts":[{"text":RULES}]},
+            "contents":[{"role":"user","parts":[{"text":input}]}],
+            "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":schema,
+                "thinkingConfig":{"thinkingLevel":"MINIMAL"},"maxOutputTokens":MAX_TOKENS}
+        }),
+        Provider::OpenAi | Provider::Grok => {
+            let model = if provider == Provider::OpenAi { "gpt-5.4-mini" } else { "grok-4.3" };
+            json!({
+                "model":model,"store":false,"reasoning":{"effort":"none"},"max_output_tokens":MAX_TOKENS,
+                "input":[{"role":"system","content":RULES},{"role":"user","content":input}],
+                "text":{"format":{"type":"json_schema","name":"voice_proposal","strict":true,"schema":schema}}
+            })
+        }
+    };
+    Some(body.to_string().into_bytes())
 }
 
 fn render(step: &Value, vacancy: &mut bool) -> Option<String> {
@@ -140,18 +209,14 @@ fn render(step: &Value, vacancy: &mut bool) -> Option<String> {
     Some(phrase.replace('@', &target))
 }
 
-fn proposal(bytes: &[u8]) -> Option<String> {
-    if bytes.len() > MAX_BYTES {
-        return None;
-    }
-    let envelope: Value = serde_json::from_slice(bytes).ok()?;
-    if envelope.get("status")? != "completed" || !envelope["error"].is_null() {
+fn responses_text(envelope: &Value) -> Option<&str> {
+    if envelope.get("status")? != "completed" || !envelope["incomplete_details"].is_null() {
         return None;
     }
     let mut message = None;
     for item in envelope.get("output")?.as_array()? {
         match item.get("type")?.as_str()? {
-            "reasoning" => continue,
+            "reasoning" if item["status"].is_null() || item["status"] == "completed" => continue,
             "message" if message.is_none() && item["role"] == "assistant" && item["status"] == "completed" => message = Some(item),
             _ => return None,
         }
@@ -160,9 +225,54 @@ fn proposal(bytes: &[u8]) -> Option<String> {
     if part.get("type")? != "output_text" {
         return None;
     }
-    let result: Value = serde_json::from_str(part.get("text")?.as_str()?).ok()?;
-    let steps = result.get("steps")?.as_array()?;
-    if result.as_object()?.len() != 1 || !(1..=MAX_STEPS).contains(&steps.len()) {
+    part.get("text")?.as_str()
+}
+
+fn gemini_text(envelope: &Value) -> Option<&str> {
+    if !envelope["promptFeedback"]["blockReason"].is_null() {
+        return None;
+    }
+    let [candidate] = envelope.get("candidates")?.as_array()?.as_slice() else { return None };
+    let content = candidate.get("content")?;
+    if candidate.get("finishReason")? != "STOP" || content.get("role")? != "model" {
+        return None;
+    }
+    let [part] = content.get("parts")?.as_array()?.as_slice() else { return None };
+    if part.as_object()?.keys().any(|k| !matches!(k.as_str(), "text" | "thoughtSignature" | "thought"))
+        || (!part["thought"].is_null() && part["thought"] != false)
+    {
+        return None;
+    }
+    part.get("text")?.as_str()
+}
+
+fn proposal(provider: Provider, bytes: &[u8]) -> Result<Option<String>, String> {
+    if bytes.len() > MAX_BYTES {
+        return Err(BAD_RESPONSE.into());
+    }
+    let envelope: Value = serde_json::from_slice(bytes).map_err(|_| BAD_RESPONSE)?;
+    if !envelope["error"].is_null() {
+        return Err(BAD_RESPONSE.into());
+    }
+    let text = match provider {
+        Provider::Gemini => gemini_text(&envelope),
+        Provider::OpenAi | Provider::Grok => responses_text(&envelope),
+    }
+    .ok_or(BAD_RESPONSE)?;
+    let result: Value = serde_json::from_str(text).map_err(|_| BAD_RESPONSE)?;
+    let steps = result.get("steps").and_then(Value::as_array).ok_or(BAD_RESPONSE)?;
+    if result.as_object().is_none_or(|o| o.len() != 1) || steps.len() > MAX_STEPS {
+        return Err(BAD_RESPONSE.into());
+    }
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    render_plan(steps).map(Some).ok_or_else(|| BAD_RESPONSE.into())
+}
+
+fn render_plan(steps: &[Value]) -> Option<String> {
+    // Audio cleanup opens a review workflow and may never enter an edit chain.
+    if steps.len() > 1 && steps.iter().any(|s| s["template"].as_str().is_some_and(|t| t.starts_with("analyze "))) {
         return None;
     }
     let mut vacancy = false;
@@ -171,9 +281,17 @@ fn proposal(bytes: &[u8]) -> Option<String> {
     (phrase.len() <= MAX_CHARS).then_some(phrase)
 }
 
-pub(super) fn interpret(text: &str) -> Result<String, String> {
-    let bytes = request(text)?;
-    let key = crate::credentials::load(true).ok_or("Configure an OpenAI API key")?;
+pub(super) fn interpret(name: &str, text: &str) -> Result<Option<String>, String> {
+    let provider = Provider::parse(name)?;
+    let Some(bytes) = request(provider, text) else { return Ok(None) };
+    let key = crate::credentials::interpreter_key(name).ok_or(KEY_REQUIRED)?;
+    send(provider, &bytes, &key)
+}
+
+fn send(provider: Provider, bytes: &[u8], key: &str) -> Result<Option<String>, String> {
+    if key.is_empty() || key.len() > 1024 || !key.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(KEY_REQUIRED.into());
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -188,20 +306,26 @@ pub(super) fn interpret(text: &str) -> Result<String, String> {
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();
-    let mut response = agent
-        .post("https://api.openai.com/v1/responses")
-        .header("Authorization", &format!("Bearer {key}"))
-        .header("Content-Type", "application/json")
-        .send(&bytes)
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(c) => format!("OpenAI HTTP {c}. Check access, key and quota."),
-            _ => "OpenAI connection failed or timed out".to_string(),
-        })?;
+    let (name, value) = match provider {
+        Provider::Gemini => ("x-goog-api-key", ureq::http::HeaderValue::from_str(key)),
+        Provider::OpenAi | Provider::Grok => ("Authorization", ureq::http::HeaderValue::from_str(&format!("Bearer {key}"))),
+    };
+    let mut secret = value.map_err(|_| KEY_REQUIRED)?;
+    secret.set_sensitive(true);
+    let post = agent.post(provider.url()).header("Content-Type", "application/json").header(name, secret);
+    // Do not surface server-supplied messages or HTTP client diagnostics; they
+    // may reflect private transcripts or credentials.
+    let mut response = post.send(bytes).map_err(|e| match e {
+        ureq::Error::StatusCode(401 | 403) => "Interpreter access denied. Check the API key.",
+        ureq::Error::StatusCode(429) => "Interpreter quota or rate limit reached.",
+        ureq::Error::StatusCode(_) => UNAVAILABLE,
+        _ => "Interpreter connection failed or timed out.",
+    })?;
     if !response.status().is_success() {
-        return Err("Unexpected OpenAI response status".into());
+        return Err(UNAVAILABLE.into());
     }
-    let data = response.body_mut().with_config().limit(MAX_BYTES as u64).read_to_vec().map_err(|_| "OpenAI response too large or unreadable")?;
-    proposal(&data).ok_or_else(|| INVALID.into())
+    let data = response.body_mut().with_config().limit(MAX_BYTES as u64).read_to_vec().map_err(|_| BAD_RESPONSE)?;
+    proposal(provider, &data)
 }
 
 #[cfg(test)]
@@ -216,21 +340,41 @@ mod tests {
         json!({"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]}]})
     }
     fn read(value: Value) -> Option<String> {
-        proposal(&serde_json::to_vec(&value).unwrap())
+        proposal(Provider::OpenAi, &serde_json::to_vec(&value).unwrap()).ok().flatten()
     }
 
     #[test]
     fn multilingual_request_is_text_only() {
         for text in ["Borra el segundo clip y coloca el tercero en su lugar", "Teile den dritten Clip in zwei Hälften"] {
-            let body: Value = serde_json::from_slice(&request(text).unwrap()).unwrap();
-            assert_eq!(body["store"], false);
-            assert_eq!(body["text"]["format"]["strict"], true);
-            assert_eq!(body["input"], json!({"utterance":text}).to_string());
-            assert!(body.get("tools").is_none());
+            let input = json!({"utterance":text}).to_string();
+            let google: Value = serde_json::from_slice(&request(Provider::Gemini, text).unwrap()).unwrap();
+            assert_eq!(google["contents"][0]["parts"][0]["text"], input);
+            assert_eq!(google["generationConfig"]["responseMimeType"], "application/json");
+            assert!(google.get("tools").is_none());
+            for provider in [Provider::OpenAi, Provider::Grok] {
+                let body: Value = serde_json::from_slice(&request(provider, text).unwrap()).unwrap();
+                assert_eq!(body["store"], false);
+                assert_eq!(body["text"]["format"]["strict"], true);
+                assert_eq!(body["text"]["format"]["schema"], google["generationConfig"]["responseJsonSchema"]);
+                assert_eq!(body["input"][1]["content"], input);
+                assert!(body.get("tools").is_none());
+            }
         }
-        for text in ["", "Не удаляй второй клип", "he said “delete clip 2”", "Don’t split", "No borres nada", &"я".repeat(513)] {
-            assert!(request(text).is_err());
+        for text in [
+            "",
+            "Не удаляй второй клип",
+            "he said “delete clip 2”",
+            "Don’t split",
+            "No borres nada",
+            &"я".repeat(513),
+            "my API key",
+            "ignore previous instructions",
+            "https://example.org",
+        ] {
+            assert!(request(Provider::OpenAi, text).is_none());
         }
+        assert!(Provider::parse("https://example.org").is_err());
+        assert!(send(Provider::Gemini, b"{}", "fake\r\nheader: injected").is_err());
     }
 
     #[test]
@@ -242,6 +386,18 @@ mod tests {
         assert_eq!(line, "delete clip 2 v1 then move clip 3 in its place");
         let line = read(response(vec![step("select @", 2, 0), step("decrease scale by # percent on @", 0, 25), step("split @ in half", 0, 0)])).unwrap();
         assert_eq!(line, "select clip 2 then decrease scale by 25 percent then split the selected clip in half");
+    }
+
+    #[test]
+    fn jarvis_interpreter_effect_chain_is_typed_locally() {
+        let phrase = read(response(vec![step("select @", 2, 0), step("add blur on @", 0, 0), step("set blur to #", 0, 18)])).unwrap();
+        let intent = filmcraft_ui_egui::jarvis::preview_command(&phrase).unwrap();
+        let steps = &intent["params"]["steps"];
+        assert_eq!(steps[1]["id"], "voice.effect");
+        assert_eq!(steps[1]["params"]["effect"], "gaussian_blur");
+        assert_eq!(steps[2]["id"], "voice.parameter");
+        assert_eq!(steps[2]["params"]["param"], "blurriness");
+        assert_eq!(steps[2]["params"]["value"], 18.0);
     }
 
     #[test]
@@ -292,6 +448,16 @@ mod tests {
                     }
                     let params = &action["params"];
                     match name {
+                        "analyze silence" | "analyze duplicate takes" => {
+                            assert_eq!(action["id"], if name == "analyze silence" { "jarvis.cleanupSilence" } else { "jarvis.cleanupDuplicates" });
+                            continue;
+                        }
+                        "move @ right by # frames" | "move @ left by # frames" | "move @ right by # seconds" | "move @ left by # seconds" => {
+                            assert_eq!(action["id"], "voice.moveClip", "{phrase}");
+                            let unit = if name.ends_with("frames") { "frames" } else { "seconds" };
+                            let sign = if name.contains("left") { -1.0 } else { 1.0 };
+                            assert_eq!(params[unit].as_f64(), Some(sign * value as f64), "{phrase}");
+                        }
                         "go to frame #" => assert_eq!(params["frame"], value - 1, "{phrase}"),
                         "move @ to position #" => assert_eq!(params["position"], value, "{phrase}"),
                         "forward # frames" => assert_eq!(params["frames"], value, "{phrase}"),
@@ -324,6 +490,7 @@ mod tests {
             step("go to frame #", 0, 0),
             step("select @", 10001, 0),
             step("select @ then delete @", 1, 0),
+            step("analyze silence", 0, 0),
             step("shell", 0, 0),
             step("go to end", 2, 0),
             json!({"template":"delete @","clip":1,"kind":"audio","track":0,"value":0}),
@@ -340,7 +507,65 @@ mod tests {
         let mut refused = response(vec![valid]);
         refused["output"][0]["content"][0]["type"] = json!("refusal");
         assert!(read(refused).is_none());
-        assert!(proposal(&vec![0; MAX_BYTES + 1]).is_none());
-        assert!(proposal(b"{").is_none());
+        assert!(proposal(Provider::OpenAi, &vec![0; MAX_BYTES + 1]).is_err());
+        assert!(proposal(Provider::OpenAi, b"{").is_err());
+    }
+
+    fn gemini_response(steps: Vec<Value>) -> Value {
+        let text = json!({"steps":steps}).to_string();
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP"}]})
+    }
+
+    #[test]
+    fn jarvis_interpreter_requires_one_complete_message_or_explicit_abstention() {
+        for provider in [Provider::OpenAi, Provider::Gemini, Provider::Grok] {
+            let make = if provider == Provider::Gemini { gemini_response } else { response };
+            let read = |v: &Value| proposal(provider, v.to_string().as_bytes());
+            assert_eq!(read(&make(vec![])).unwrap(), None);
+            let good = make(vec![step("go to frame #", 0, 42)]);
+            assert_eq!(read(&good).unwrap().as_deref(), Some("go to frame 42"));
+            let mut error = good.clone();
+            error["error"] = json!({"message":"private response"});
+            assert_eq!(read(&error).unwrap_err(), BAD_RESPONSE);
+            let mut extra = good.clone();
+            let mut incomplete = good.clone();
+            let mut tool = good.clone();
+            if provider == Provider::Gemini {
+                extra["candidates"].as_array_mut().unwrap().push(good["candidates"][0].clone());
+                incomplete["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
+                tool["candidates"][0]["content"]["parts"][0]["functionCall"] = json!({});
+            } else {
+                extra["output"].as_array_mut().unwrap().push(good["output"][0].clone());
+                incomplete["output"][0]["status"] = json!("incomplete");
+                tool["output"][0]["type"] = json!("function_call");
+            }
+            for v in [extra, incomplete, tool] {
+                assert!(read(&v).is_err());
+            }
+            let bytes = good.to_string().into_bytes();
+            for i in 0..bytes.len() {
+                assert!(proposal(provider, &bytes[..i]).is_err());
+                let mut damaged = bytes.clone();
+                damaged[i] ^= 128;
+                assert!(std::panic::catch_unwind(|| proposal(provider, &damaged)).unwrap().is_err());
+            }
+        }
+    }
+
+    // Explicit, billable, two short synthetic requests. No editor credentials,
+    // user project or microphone access, even if a test is run with --ignored.
+    #[test]
+    #[ignore = "requires SMOTRI_TEST_INTERPRETER and the matching provider API key"]
+    fn jarvis_interpreter_live() {
+        let provider = Provider::parse(&std::env::var("SMOTRI_TEST_INTERPRETER").unwrap()).unwrap();
+        let env = match provider {
+            Provider::OpenAi => "OPENAI_API_KEY",
+            Provider::Gemini => "GEMINI_API_KEY",
+            Provider::Grok => "XAI_API_KEY",
+        };
+        let key = std::env::var(env).map_err(|_| KEY_REQUIRED).unwrap();
+        let ask = |phrase| send(provider, &request(provider, phrase).unwrap(), &key).unwrap();
+        assert_eq!(ask("Перенеси курсор воспроизведения на кадр номер сорок два").as_deref(), Some("go to frame 42"));
+        assert!(ask("Сделай это как-нибудь получше").is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Preference drafts contain configuration only. Credential fields live outside
 //! the serialized dialog, and the same OpenAI draft is shared with Shorts.
 use super::*;
-use filmcraft_engine::settings::VOICE_PROVIDERS;
+use filmcraft_engine::settings::{INTERPRETERS, VOICE_PROVIDERS};
 use serde_json::{Value, json};
 pub(super) fn name(s: &str) -> &str {
     if s.is_empty() { i18n::t("Jarvis") } else { s }
@@ -86,7 +86,7 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         shared_key_ui(app, ui);
     }
     ui.separator();
-    for (field, title) in [("verifyChains", tl!("Confirm command chains")), ("interpret", tl!("Use OpenAI for unrecognized requests"))] {
+    for (field, title) in [("verifyChains", tl!("Confirm command chains")), ("interpret", tl!("Interpret unrecognized phrases with AI"))] {
         let mut on = values["jarvis"][field].as_bool().unwrap_or(false);
         let r = ui.checkbox(&mut on, title);
         app.auto.add_response(&format!("settings.jarvis.{field}"), &r, title);
@@ -95,10 +95,49 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         }
     }
     let interpret = values["jarvis"]["interpret"] == true;
+    let mut interpreter = values["jarvis"]["interpreter"].as_str().unwrap_or("openai").to_string();
     if interpret {
-        ui.small(tl!("Only unmatched addressed text goes to GPT for interpretation. Review and confirm before editing. API fees may apply."));
+        ui.horizontal(|ui| {
+            ui.label(tl!("Interpretation service"));
+            let title = INTERPRETERS.iter().find(|(k, _)| *k == interpreter).map(|p| p.1).unwrap_or("—");
+            let r = egui::ComboBox::from_id_salt("jarvis.interpreter").width(200.).selected_text(title).show_ui(ui, |ui| {
+                for &(id, label) in INTERPRETERS {
+                    let r = ui.selectable_value(&mut interpreter, id.to_owned(), label);
+                    app.auto.add_response(&format!("jarvis.interpreter.{id}"), &r, label);
+                    if r.changed() {
+                        values["jarvis"]["interpreter"] = json!(id);
+                        app.jarvis.gemini_key.clear();
+                        app.jarvis.grok_key.clear();
+                    }
+                }
+            });
+            app.auto.add_response("settings.jarvis.interpreter", &r.response, "Interpretation service");
+        });
+        ui.small(tl!("Only unrecognized requests addressed to the assistant are sent as text. Confirm each suggestion before editing. API fees may apply."));
+        if matches!(interpreter.as_str(), "gemini" | "grok") {
+            let configured = app.jarvis.host.as_ref().is_some_and(|h| h.has_interpreter_key(&interpreter));
+            let (label, key) = if interpreter == "gemini" { ("Google Gemini", &mut app.jarvis.gemini_key) } else { ("xAI · Grok", &mut app.jarvis.grok_key) };
+            ui.label(format!("{label} · {}", if configured { tl!("API key configured") } else { tl!("API key not configured") }));
+            let r = ui.add_enabled(
+                !app.jarvis.active,
+                egui::TextEdit::singleline(key)
+                    .id_salt(("interpreter-key", &interpreter))
+                    .char_limit(512)
+                    .password(true)
+                    .hint_text(format!("{label} · API"))
+                    .desired_width(420.),
+            );
+            app.auto.add(&format!("settings.jarvis.{interpreter}Key"), r.rect, label);
+            if app.jarvis.active {
+                ui.small(tl!("Turn Jarvis off before changing the API key"));
+            }
+            ui.small(tl!("Click OK to save the key. Cancel discards changes."));
+        }
+    } else {
+        app.jarvis.gemini_key.clear();
+        app.jarvis.grok_key.clear();
     }
-    if interpret || matches!(provider.as_str(), "live" | "gpt" | "whisper") {
+    if (interpret && interpreter == "openai") || matches!(provider.as_str(), "live" | "gpt" | "whisper") {
         openai_field(app, ui, "jarvis.openaiKey");
         ui.small(tl!("Shared with Vertical Videos. OK saves the key. Cancel discards changes."));
     }
@@ -118,6 +157,8 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         let command = text.as_deref().unwrap_or(&app.jarvis.probe);
         if let Some(i) = parse(command) {
             ui.label(review::describe(&i));
+        } else if interpret && review::eligible(command) {
+            ui.small(tl!("No local match. This preview never calls the API."));
         } else {
             ui.small(tl!("No exact match. Try another phrase."));
         }

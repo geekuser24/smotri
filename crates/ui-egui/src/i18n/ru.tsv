@@ -4078,3 +4078,56 @@
 	Invalid review parameters	Неверные параметры проверки результатов
 	Invalid take start	Неверное время начала дубля
 	Invalid take end	Неверное время окончания дубля
+	Interpret unrecognized phrases with AI	Разбирать непонятные фразы с помощью ИИ
+	Interpretation service	Сервис для разбора фраз
+	Only unrecognized requests addressed to the assistant are sent as text. Confirm each suggestion before editing. API fees may apply.	Сервис получает только текст непонятных обращений к помощнику. Каждую предложенную правку нужно подтвердить. Запросы к API могут быть платными.
+	No local match. This preview never calls the API.	Локально команда не распознана. Во время проверки запросы к API отключены.
+	Choose effect	Выбрать эффект
+	Select effect	Выделить эффект
+	Analyze duplicate takes	Анализ дублей
+	Add effect	Добавить эффект
+	Voice Move Clip	Переместить клип голосом
+	Unknown interpretation service	Неизвестный сервис разбора фраз
+	Unsupported voice interpreter	Неизвестный сервис разбора фраз
+	Configure an API key for the selected interpreter	Добавь ключ API выбранного сервиса в настройках Джарвиса
+	Interpreter access denied. Check the API key.	Сервис отказал в доступе. Проверь ключ API.
+	Interpreter quota or rate limit reached.	Достигнут лимит запросов сервиса разбора фраз.
+	Interpreter connection failed or timed out.	Не удалось получить ответ от сервиса разбора фраз.
+	Invalid interpreter response.	Сервис вернул некорректный ответ. Правки не применены.
+	Voice interpreter unavailable.	Сервис разбора фраз недоступен.
+	Waiting for interpretation	Жду ответа от сервиса разбора фраз
+	Interpretation worker disconnected	Разбор команды прервался
+	I’m not sure what to do. Name the clip and the action.	Не понял, что сделать. Уточни, какой клип и какое действие.
+	Listening…	Слушаю…
+	select a clip or identify it by number before moving it	Выдели клип или назови его номер перед перемещением
+	the move would overwrite another clip	На этом месте уже есть другой клип
+	the move would leave the timeline	Клип выйдет за пределы таймлайна
+	select an audio clip or linked video	Выдели аудиоклип или связанное с ним видео
+	select an effect or name it	Выбери эффект или назови его
+	move by at least one frame	Сдвиг должен быть хотя бы на один кадр
+	sec	с
+	gaussian_blur	Размытие по Гауссу
+	brightness_contrast	Яркость и контрастность
+	black_white	Чёрно-белый
+	shaker	Тряска
+	opacity	Непрозрачность
+	motion	Движение
+	rotation	Поворот
+	scale	Масштаб
+	blurriness	Размытие
+	strength	Сила
+	set	установить
+	frequency	Частота
+	volume	Громкость
+	level	Уровень
+	brightness	Яркость
+	contrast	Контрастность
+	add	изменить на
+	Play	Воспроизвести
+	Pause	Пауза
+	Name the effect	Назовите эффект
+	Go to time	Перейти ко времени
+	OpenAI	OpenAI
+	Google Gemini	Google Gemini
+	xAI · Grok	xAI · Grok
+	dB	дБ
