@@ -1833,9 +1833,12 @@ fn build() -> Vec<CommandSpec> {
             let ids = s.edit("Duplicate", |p, st| {
                 let mut out = Vec::new();
                 for id in sel {
-                    if let Some(it) = p.item(id).cloned() {
-                        let nid = p.add_item(&format!("{} Copy", it.name), it.label, it.kind.clone(), None);
-                        out.push(nid);
+                    if let Some(copy) = p.duplicate_item(id) {
+                        copy.name.push_str(" Copy");
+                        // in Freeform view the copy gets a card of its own, not one on top of its
+                        // source's or in its source's stack
+                        copy.metadata.retain(|k, _| !crate::project_panel::is_freeform_key(k));
+                        out.push(copy.id);
                     }
                 }
                 st.project_selection = out.clone();

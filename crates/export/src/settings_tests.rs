@@ -1339,7 +1339,7 @@ fn own_importer_reads_32_bit_flac_at_full_scale() {
 fn size_limit_budget_and_hostile_inputs() {
     let mut s = ExportSettings { target_size_bytes: Some(20_000_000), ..Default::default() };
     s.fit_size_limit(Tick(60 * TICKS_PER_SECOND)).unwrap();
-    assert_eq!((s.bitrate_kbps, s.audio.bitrate_kbps), (2427, 128));
+    assert_eq!((s.bitrate_kbps, s.audio.bitrate_kbps), (2516, 128));
     assert_eq!(s.bitrate_mode, BitrateMode::Vbr2Pass);
     assert_eq!(s.hardware_encoding, HardwareEncoding::Off);
     let saved = serde_json::to_value(&s).unwrap();
@@ -1456,13 +1456,72 @@ fn size_limit_retries_are_bounded_and_do_not_publish_oversize() {
     };
     let prog = Progress::default();
     let error = export(&p, seq, &s, &m, &prog).unwrap_err();
-    assert!(matches!(error, ExportError::SizeLimit { .. }), "{error}");
+    assert!(matches!(error, ExportError::Unsupported(_)), "{error}");
+    assert_eq!(prog.done.load(Ordering::Relaxed), 0);
     assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     assert!(!prog.finished.load(Ordering::Relaxed));
     let mut rate = s;
     rate.bitrate_kbps = 200;
-    assert!(rate.lower_size_bitrate(1_100_000, 1_000_000));
-    assert_eq!(rate.bitrate_kbps, 170);
-    assert!(!rate.lower_size_bitrate(10_000_000, 1_000_000));
+    assert!(rate.lower_size_bitrate(1_100_000, 1_000_000, 800_000, false));
+    assert_eq!(rate.bitrate_kbps, 172);
+    assert!(!rate.lower_size_bitrate(10_000_000, 1_000_000, 1_000_000, true));
+    assert!(!rate.lower_size_bitrate(u64::MAX, 1_000_000, 0, true));
+    assert!(rate.lower_size_bitrate(2_000_000, 1_000_000, 1_900_000, true));
+    assert_eq!(rate.bitrate_kbps, 100);
+    assert!(!rate.lower_size_bitrate(2_000_000, 1_000_000, 1_900_000, true));
+}
+
+#[test]
+fn size_limit_uses_output_frames_and_audio_budget() {
+    let mut s = ExportSettings { target_size_bytes: Some(1_000_000), frame_rate: Some(FrameRate::FPS_24), ..Default::default() };
+    let frame = FrameRate::FPS_24.frame_duration();
+    s.fit_size_limit_for_range(FrameRate::FPS_60, TimeRange::new(Tick(1), frame)).unwrap();
+    let two = s.bitrate_kbps;
+    s.fit_size_limit(frame + frame).unwrap();
+    assert_eq!(s.bitrate_kbps, two);
+    assert_eq!(s.audio.bitrate_kbps, 320);
+    s.include_audio = false;
+    s.fit_size_limit(frame + frame).unwrap();
+    assert!(s.bitrate_kbps >= two + 320);
+    s.frame_rate = Some(FrameRate { num: i64::MAX, den: 1 });
+    assert!(s.fit_size_limit(frame).is_err());
+    s.frame_rate = None;
+    assert!(s.fit_size_limit_for_range(FrameRate::FPS_24, TimeRange::new(Tick::MAX, frame)).is_err());
+}
+
+#[test]
+fn size_limit_retry_reuses_analysis_and_rewinds_the_mix() {
+    let (p, seq, m) = matte([0.3, 0.1, 0.8, 1.0], 64, 32, Some(-18.0));
+    let dir = Scratch::new("size-forced-retry");
+    let mut s = ExportSettings {
+        path: dir.path("retry.mp4"),
+        target_size_bytes: Some(1_000_000),
+        range: Some(TimeRange::new(FrameRate::FPS_24.tick_of(3), FrameRate::FPS_24.tick_of(12))),
+        ..Default::default()
+    };
+    s.effects.loudness.enabled = true;
+    let progress = Progress::default();
+    let mut job = Exporter::new(p, seq, &s, &progress).unwrap();
+    for _ in 0..64 {
+        assert!(matches!(job.step(&m, &progress).unwrap(), Step::Progress));
+        if progress.done.load(Ordering::Relaxed) == 24 {
+            break;
+        }
+    }
+    assert_eq!(progress.done.load(Ordering::Relaxed), 24);
+    job.simulate_oversize(&progress).unwrap();
+    assert_eq!(progress.total.load(Ordering::Relaxed), 36);
+    assert_eq!(progress.done.load(Ordering::Relaxed), 24);
+    for _ in 0..64 {
+        if let Step::Done(report) = job.step(&m, &progress).unwrap() {
+            assert_eq!(report.frames, 12);
+            assert!(report.bytes > 0 && report.bytes <= 1_000_000);
+            assert_eq!(progress.done.load(Ordering::Relaxed), 36);
+            let src = filmcraft_codecs::open_bytes("retry.mp4", std::fs::read(&s.path).unwrap().into()).unwrap();
+            assert!(src.audio(0, 2400, 48_000).is_ok());
+            return;
+        }
+    }
+    panic!("retry did not finish");
 }

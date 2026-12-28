@@ -553,10 +553,101 @@ fn export_size_limit_controls_resolve_and_queue() {
         texts(&shape.shape, &mut labels);
     }
     assert!(labels.iter().any(|text| text == "Сжать до"), "{labels:?}");
+    assert!(labels.iter().any(|text| text.contains("Мбит/с") && text.contains("2 прохода")), "{labels:?}");
+    assert!(labels.iter().any(|text| text.contains("кбит/с") && text.contains("Стерео")), "{labels:?}");
     d.snapshot("export-size-limit-ru");
     d.exec("prefs.set", json!({"key":"general.interfaceLanguage","value":"en"}));
     d.frames(3);
     d.snapshot("export-size-limit-en");
     d.click("export.sizeLimit.enabled");
     assert!(d.app().ui.export.settings.target_size_bytes.is_none());
+}
+
+#[test]
+fn export_size_limit_restores_manual_controls_and_only_overrides_automatic_fields() {
+    use filmcraft_engine::export::{AudioCodec, BitrateMode, HardwareEncoding};
+    let mut d = Driver::new("size-limit-restore");
+    d.ok("ui.set", json!({"mode":"export"}));
+    d.frames(3);
+    let s = &mut d.app().ui.export.settings;
+    s.bitrate_mode = BitrateMode::Vbr1Pass;
+    s.bitrate_kbps = 17_850;
+    s.max_bitrate_kbps = Some(25_000);
+    s.adaptive_bitrate = None;
+    s.hardware_encoding = HardwareEncoding::Auto;
+    s.audio.codec = AudioCodec::Flac;
+    s.audio.channels = 6;
+    s.audio.bitrate_kbps = 256;
+    let mut expected = s.clone();
+    d.frames(3);
+    d.click("export.sizeLimit.enabled");
+    let fitted = &d.app().ui.export.settings;
+    assert_eq!(fitted.bitrate_mode, BitrateMode::Vbr2Pass);
+    assert_eq!(fitted.hardware_encoding, HardwareEncoding::Off);
+    assert_eq!((fitted.audio.codec, fitted.audio.channels), (AudioCodec::Aac, 2));
+    d.click("export.video.bitrateMode");
+    assert!(!d.has("export.video.bitrateMode.option.0"), "the automatic mode cannot be edited");
+    d.click("export.video.hardwareEncoding");
+    assert_eq!(d.app().ui.export.settings.hardware_encoding, HardwareEncoding::Off);
+    d.click("export.section.video");
+    d.click("export.audio.codec");
+    assert!(!d.has("export.audio.codec.option.0"), "the automatic audio codec cannot be edited");
+    d.click("export.audio.bitrate");
+    assert!(!d.has("export.audio.bitrate.option.0"));
+    d.ok(
+        "ui.set",
+        json!({"export":{"range":"custom","customStart":0.001,"customEnd":4.001,"settings":{"targetSizeBytes":3_000_000,"audio":{"sample_rate":44100}}}}),
+    );
+    d.frames(3);
+    expected.audio.sample_rate = Some(44_100);
+    let actual = d.app().ui.export.settings.clone();
+    assert_eq!(actual.audio.sample_rate, expected.audio.sample_rate);
+    let resolved = d.exec("export.resolve", json!({"settings":serde_json::to_value(actual).unwrap(),"range":"custom","startSeconds":0.001,"endSeconds":4.001}));
+    assert_eq!(resolved["output"]["targetKbps"], d.app().ui.export.settings.bitrate_kbps);
+    d.click("export.sizeLimit.enabled");
+    assert_eq!(serde_json::to_value(&d.app().ui.export.settings).unwrap(), serde_json::to_value(expected).unwrap());
+}
+
+#[test]
+fn export_size_limit_clears_on_format_or_preset_change_and_blocks_impossible_budgets() {
+    use filmcraft_engine::export::{BitrateMode, Format};
+    let mut d = Driver::new("size-limit-changes");
+    d.ok("ui.set", json!({"mode":"export"}));
+    d.frames(3);
+    let initial = serde_json::to_value(&d.app().ui.export.settings).unwrap();
+    d.click("export.sizeLimit.enabled");
+    d.ok("ui.set", json!({"export":{"range":"custom","customStart":0.0,"customEnd":3600.0,"settings":{"targetSizeBytes":1_000_000}}}));
+    d.frames(3);
+    assert!(d.has("export.sizeLimit.error"));
+    d.click("export.sendToQueue");
+    assert!(d.queue().is_empty(), "a failed fit cannot queue a job with the last valid rates");
+    d.ok("ui.set", json!({"export":{"range":"entire","settings":{"targetSizeBytes":null}}}));
+    d.frames(3);
+    assert!(!d.has("export.sizeLimit.error"));
+    assert_eq!(serde_json::to_value(&d.app().ui.export.settings).unwrap(), initial);
+
+    d.click("export.sizeLimit.enabled");
+    d.ok("ui.set", json!({"export":{"settings":{"format":"prores"}}}));
+    d.frames(3);
+    assert_eq!(d.app().ui.export.settings.format, Format::ProRes);
+    assert!(d.app().ui.export.settings.target_size_bytes.is_none());
+    assert!(!d.has("export.sizeLimit.mb"));
+    d.ok("ui.set", json!({"export":{"preset":"YouTube 1080p Full HD"}}));
+    d.frames(3);
+    d.click("export.sizeLimit.enabled");
+    assert!(d.has("export.sizeLimit.mb"));
+    d.ok("ui.set", json!({"export":{"preset":"Apple ProRes 422 LT"}}));
+    d.frames(3);
+    let expected = d.app().session.export_presets.find("Apple ProRes 422 LT").unwrap().settings;
+    assert_eq!(serde_json::to_value(&d.app().ui.export.settings).unwrap(), serde_json::to_value(expected).unwrap());
+
+    // Large rates from an imported preset cannot overflow the fallback maximum in the Video panel.
+    let s = &mut d.app().ui.export.settings;
+    s.format = Format::H264;
+    s.bitrate_mode = BitrateMode::Vbr1Pass;
+    s.adaptive_bitrate = None;
+    s.max_bitrate_kbps = Some(18_000);
+    s.bitrate_kbps = u32::MAX;
+    d.frames(3);
+    assert!(d.has("export.video.max"));
 }

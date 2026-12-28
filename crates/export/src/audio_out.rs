@@ -146,6 +146,11 @@ impl AudioOut {
         Ok(())
     }
 
+    /// Restart an identical mix after video retargeting. The measured gain stays valid.
+    pub(crate) fn restart(&mut self, start: filmcraft_time::Tick) {
+        self.rewind(start.to_units_floor(i64::from(self.sr)), self.loudness.map_or(0.0, |report| report.gain_db));
+    }
+
     /// Restore the output cursor and limiter history between measuring passes and delivery.
     fn rewind(&mut self, start: i64, gain_db: f64) {
         self.out = start;
@@ -187,6 +192,15 @@ impl AudioOut {
 
     /// Output samples up to `until` (exclusive), planar; None when there is nothing new.
     pub fn pull(&mut self, until: i64, sources: &dyn SourceProvider) -> Result<Option<Vec<Vec<f32>>>> {
+        self.pull_inner(until, sources, false)
+    }
+
+    /// The stepped exporter checks the thread-local pending flag after this call.
+    pub(crate) fn pull_ready(&mut self, until: i64, sources: &dyn SourceProvider) -> Result<Option<Vec<Vec<f32>>>> {
+        self.pull_inner(until, sources, true)
+    }
+
+    fn pull_inner(&mut self, until: i64, sources: &dyn SourceProvider, defer_pending: bool) -> Result<Option<Vec<Vec<f32>>>> {
         let until = until.min(self.end);
         if until <= self.out {
             return Ok(None);
@@ -194,6 +208,10 @@ impl AudioOut {
         let want_in = until + self.latency;
         let n_in = (want_in - self.next_in).max(0) as usize;
         let mut buf = self.mix(self.next_in, n_in, sources)?;
+        // Do not advance the mixer cursor, the limiter or its look-ahead on an incomplete read.
+        if defer_pending && filmcraft_media::pending::is_set() {
+            return Ok(None);
+        }
         // the first call also fills the limiter's look-ahead
         let drop = (self.latency - (self.next_in - self.out)).clamp(0, n_in as i64) as usize;
         self.next_in = want_in;
@@ -220,7 +238,7 @@ impl AudioOut {
 
     /// Everything still to come (to the end of the range).
     pub fn rest(&mut self, sources: &dyn SourceProvider) -> Result<Option<Vec<Vec<f32>>>> {
-        self.pull(self.end, sources)
+        self.pull_ready(self.end, sources)
     }
 }
 

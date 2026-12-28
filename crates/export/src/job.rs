@@ -10,8 +10,7 @@
 //!
 //! When a source's bytes are not available yet (asynchronous web reads mark
 //! [`filmcraft_media::pending`]), the video batch is rendered again on the next call: nothing is encoded
-//! from frames with missing media. Known, pre-existing web issue (TODO, separate fix): the audio pull
-//! has already advanced its position when it hits a pending source, so a retried group loses its audio.
+//! from frames with missing media. A pending mix also leaves audio cursors and limiter state intact.
 //!
 //! The file does not depend on how many frames a step renders (one per core natively, one on the
 //! web): packets go to the muxer in fixed groups of [`INTERLEAVE`] output frames, each followed by
@@ -40,8 +39,7 @@
 //!   flag after every frame, on whatever thread drew it, and a batch that saw it is discarded:
 //!   a prefetched batch that hit pending is dropped and rendered again by the next step, and
 //!   nothing is ever encoded from it. The audio pull checks the flag on the encoding thread right
-//!   after pulling, before a frame is encoded (the batch is then not encoded; its audio is not
-//!   recovered, see the known issue above) and the prefetched batch is dropped too, because the step
+//!   after pulling, before a frame is encoded. The prefetched batch is dropped too, because the step
 //!   did not advance `next`.
 //! * **Cancellation** is checked at the start of every step, which drops the prefetched frames;
 //!   the prefetch is not started once it is set.
@@ -150,6 +148,7 @@ pub enum Step {
 pub struct Exporter {
     pipe: Arc<Pipeline>,
     size_attempt: u8,
+    video_bytes: u64,
     settings: ExportSettings,
     f0: i64,
     f1: i64,
@@ -214,13 +213,24 @@ fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Resu
         .ok_or_else(|| ExportError::Unsupported(format!("{} encoder not available yet", settings.video_format().label())))?
 }
 
+fn make_aenc(audio: Option<&AudioOut>, settings: &ExportSettings) -> Result<Option<Box<dyn AudioEncoder>>> {
+    Ok(match (audio, settings.audio_codec()) {
+        (Some(a), AudioCodec::Aac) => {
+            let found = audio_factories().read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|f| f(settings.format, a.sr, a.channels as u32, settings));
+            Some(found.ok_or_else(|| ExportError::Unsupported("AAC encoder not available".into()))??)
+        }
+        (Some(a), AudioCodec::Flac) => Some(Box::new(crate::FlacAudio::new(a.sr, a.channels as u32, settings)?)),
+        _ => None,
+    })
+}
+
 impl Exporter {
     /// Set up an export (encoder, output size, colour signalling); sets `progress.total`.
     pub fn new(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, progress: &Progress) -> Result<Self> {
-        timed(Stage::Setup, || Self::set_up(project, seq, settings, progress, 0))
+        timed(Stage::Setup, || Self::set_up(project, seq, settings, progress))
     }
 
-    fn set_up(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, progress: &Progress, size_attempt: u8) -> Result<Self> {
+    fn set_up(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, progress: &Progress) -> Result<Self> {
         if !stepped(settings.format) {
             return Err(ExportError::Unsupported(format!("{} is not a stepped export", settings.format.label())));
         }
@@ -236,12 +246,8 @@ impl Exporter {
             (true, _) => ColorSignal::HLG,
             _ => ColorSignal::default(),
         };
-        if size_attempt == 0 && settings.target_size_bytes.is_some() {
-            let range = export_range(&project, seq, &settings)?;
-            let rate = settings.frame_rate.unwrap_or(q.settings.frame_rate);
-            let (start, end) = frame_span(rate, range);
-            settings.fit_size_limit(rate.tick_of(end) - rate.tick_of(start))?;
-        }
+        let range = export_range(&project, seq, &settings)?;
+        settings.fit_size_limit_for_range(q.settings.frame_rate, range)?;
         // bake the derived bitrate / keyframe values in for the encoder factories
         let r = settings.resolve(q.settings.width, q.settings.height, q.settings.frame_rate, q.settings.sample_rate);
         settings.bitrate_kbps = r.target_kbps;
@@ -250,7 +256,6 @@ impl Exporter {
         settings.adaptive_bitrate = None;
         let two_pass = settings.video_format() == Format::H264 && settings.bitrate_mode == BitrateMode::Vbr2Pass;
         settings.h264_pass = if two_pass { H264Pass::First } else { H264Pass::Single };
-        let range = export_range(&project, seq, &settings)?;
         let pipe = Arc::new(Pipeline::new(project.clone(), seq, &settings, hdr_out)?);
         let (f0, f1) = frame_span(pipe.rate, range);
         let nframes = (f1 - f0) as u64;
@@ -261,18 +266,11 @@ impl Exporter {
         let venc = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
         let brand = if settings.format.is_mp4_with(settings.multiplexer) { Brand::Mp4 } else { Brand::Mov };
         let audio = if settings.has_audio() { Some(AudioOut::new(project.clone(), seq, &settings, range)?) } else { None };
-        let aenc: Option<Box<dyn AudioEncoder>> = match (&audio, settings.audio_codec()) {
-            (Some(a), AudioCodec::Aac) => {
-                let found =
-                    audio_factories().read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|f| f(settings.format, a.sr, a.channels as u32, &settings));
-                Some(found.ok_or_else(|| ExportError::Unsupported("AAC encoder not available".into()))??)
-            }
-            (Some(a), AudioCodec::Flac) => Some(Box::new(crate::FlacAudio::new(a.sr, a.channels as u32, &settings)?)),
-            _ => None,
-        };
+        let aenc = make_aenc(audio.as_ref(), &settings)?;
         let measured = !settings.effects.loudness.enabled || audio.is_none();
         Ok(Self {
-            size_attempt,
+            size_attempt: 0,
+            video_bytes: 0,
             pipe,
             f0,
             f1,
@@ -306,7 +304,7 @@ impl Exporter {
     }
 
     /// Requested frames per [`Self::step`] (default: one per core), capped by GPU renderer
-    /// capacity and the overlap memory budget. 1 keeps web UI frames short.
+    /// capacity, audio interleaving and the overlap memory budget. 1 keeps web UI frames short.
     pub fn set_batch(&mut self, n: i64) {
         self.batch = n.max(1);
     }
@@ -346,6 +344,17 @@ impl Exporter {
     fn batch_len(&self) -> i64 {
         let batch = self.pipe.render_batch_limit(self.batch);
         if self.overlapping() { overlap_batch(batch, frame_bytes(self.pipe.w, self.pipe.h, self.pipe.hdr_out), self.budget) } else { batch }
+    }
+
+    fn batch_end(&self, first: i64) -> i64 {
+        let mut end = first.saturating_add(self.batch_len()).min(self.f1);
+        if self.audio.is_some() && !self.first_pass {
+            // A batch may straddle a boundary but must not complete two audio groups:
+            // a pending read in the second would discard the first group's samples.
+            let until_cut = INTERLEAVE - first.saturating_sub(self.f0).rem_euclid(INTERLEAVE);
+            end = end.min(first.saturating_add(until_cut + INTERLEAVE - 1));
+        }
+        end
     }
 
     fn sample_at_frame(&self, f: i64, sr: u32) -> i64 {
@@ -389,6 +398,7 @@ impl Exporter {
         }
         let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
         for p in packets {
+            self.video_bytes = self.video_bytes.saturating_add(p.data.len() as u64);
             mux.write_sample(self.vt, WriteSample { data: &p.data, duration: p.duration, composition_offset: p.composition_offset, is_sync: p.key })
                 .map_err(|e| ExportError::Io(e.to_string()))?;
         }
@@ -442,6 +452,40 @@ impl Exporter {
             }
         };
         self.mux = Some(mux);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_oversize(&mut self, progress: &Progress) -> Result<()> {
+        self.mux = None;
+        self.queued.clear();
+        self.video_bytes = 900_000;
+        self.retry_size(1_010_000, 1_000_000, progress)
+    }
+
+    /// Only the second-pass bit allocation changes. Keep the scene statistics, compositor,
+    /// measured loudness and elapsed time. All frames still come from the original timeline.
+    fn retry_size(&mut self, actual: u64, limit: u64, progress: &Progress) -> Result<()> {
+        if self.size_attempt >= 2
+            || !matches!(self.settings.h264_pass, H264Pass::Second(_))
+            || !self.settings.lower_size_bitrate(actual, limit, self.video_bytes, self.size_attempt == 1)
+        {
+            return Err(ExportError::SizeLimit { actual, limit });
+        }
+        self.venc = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?;
+        if let Some(audio) = self.audio.as_mut() {
+            let start = export_range(&self.project, self.seq, &self.settings)?.start;
+            audio.restart(start);
+        }
+        self.aenc = make_aenc(self.audio.as_ref(), &self.settings)?;
+        self.size_attempt += 1;
+        self.video_bytes = 0;
+        self.next = self.f0;
+        self.at = None;
+        if !self.settings.part_of_batch {
+            progress.total.store(progress.done.load(Ordering::Relaxed).saturating_add(self.frames()), Ordering::Relaxed);
+            progress.set_status(format!("Compressing to size: attempt {}/3", self.size_attempt + 1));
+        }
         Ok(())
     }
 
@@ -519,18 +563,7 @@ impl Exporter {
                 let bytes = match w.finish(&self.settings) {
                     Ok(bytes) => bytes,
                     Err(ExportError::SizeLimit { actual, limit }) => {
-                        let mut settings = self.settings.clone();
-                        if self.size_attempt >= 2 || !settings.lower_size_bitrate(actual, limit) {
-                            return Err(ExportError::SizeLimit { actual, limit });
-                        }
-                        let mut retry = Self::set_up(self.project.clone(), self.seq, &settings, progress, self.size_attempt + 1)?;
-                        retry.batch = self.batch;
-                        retry.overlap = self.overlap;
-                        retry.budget = self.budget;
-                        retry.t0 = self.t0;
-                        progress.done.store(0, Ordering::Relaxed);
-                        progress.set_status(format!("Compressing to size: attempt {}/3", retry.size_attempt + 1));
-                        *self = retry;
+                        self.retry_size(actual, limit, progress)?;
                         return Ok(Step::Progress);
                     }
                     Err(e) => return Err(e),
@@ -560,7 +593,7 @@ impl Exporter {
         let (f, frames) = match self.ahead.take() {
             Some(a) if a.first == self.next => (a.first, a.frames),
             _ => {
-                let (f, end) = (self.next, self.next.saturating_add(self.batch_len()).min(self.f1));
+                let (f, end) = (self.next, self.batch_end(self.next));
                 let pipe = &self.pipe;
                 match timed(Stage::Render, || render_batch(pipe, f, end, sources)) {
                     Some(frames) => (f, frames),
@@ -573,8 +606,7 @@ impl Exporter {
             return Err(ExportError::Encode("internal: an empty batch was rendered".into()));
         }
         // the batch after this one, when the pool can render it while this one is encoded
-        let plan =
-            (end < self.f1 && self.overlapping() && !progress.cancel.load(Ordering::Relaxed)).then(|| (end, end.saturating_add(self.batch_len()).min(self.f1)));
+        let plan = (end < self.f1 && self.overlapping() && !progress.cancel.load(Ordering::Relaxed)).then(|| (end, self.batch_end(end)));
         let Some((a, b)) = plan else {
             return match self.encode_batch(f, frames, sources)? {
                 Encoded::Pending => Ok(Step::Pending),
@@ -628,15 +660,14 @@ impl Exporter {
         }
         let end = f.saturating_add(i64::try_from(frames.len()).unwrap_or(0));
         // the audio of every interleave group that ends in this batch, mixed before encoding so a
-        // pending source stops the step before any frame of the batch is encoded (the audio position has
-        // already moved though: known web issue, see the module docs)
+        // pending source stops the step before any frame or audio sample is committed.
         let cuts: Vec<i64> = (f + 1..=end).filter(|&g| (g - self.f0) % INTERLEAVE == 0).collect();
         let mut mixed = Vec::with_capacity(cuts.len());
         if let Some(sr) = self.audio.as_ref().map(|a| a.sr) {
             let t = web_time::Instant::now();
             for &g in &cuts {
                 let until = self.sample_at_frame(g, sr);
-                mixed.push(self.audio.as_mut().map(|a| a.pull(until, sources)).transpose()?.flatten());
+                mixed.push(self.audio.as_mut().map(|a| a.pull_ready(until, sources)).transpose()?.flatten());
             }
             note_stage(Stage::Audio, t.elapsed());
         }

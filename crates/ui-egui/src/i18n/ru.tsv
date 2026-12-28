@@ -4193,3 +4193,8 @@
 downloader.cookieSource	Edge	Edge
 downloader.cookieSource	Brave	Brave
 downloader.cookieSource	Chrome	Chrome
+	{rate} Mbps	{rate} Мбит/с
+	{rate} kbps	{rate} кбит/с
+	No audio	Без звука
+	AAC, {rate} kbps, {hz} Hz, {channels}	AAC, {rate} кбит/с, {hz} Гц, {channels}
+	{w}×{h} ({par}), {fps} fps, {field}, {profile} ({level}), {mode}, target {target} Mbps, max {max} Mbps, keyframe interval {frames}	{w}×{h} ({par}), {fps} кадров/с, {field}, {profile} ({level}), {mode}, цель {target} Мбит/с, максимум {max} Мбит/с, интервал ключевых кадров {frames}

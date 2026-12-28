@@ -2,19 +2,29 @@
 //! the camera grid. Immutable sequence snapshots also let us avoid serializing keyframes
 //! again on every UI repaint (or on an unrelated edit).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::sync::{Arc, Weak};
 
 use filmcraft_project::{ItemId, ItemKind, Project, Sequence};
 
+const MAX_SOURCES: usize = 100_000;
+
 #[derive(Default)]
 pub(crate) struct Revisions {
     project: Weak<Project>,
     proxies: bool,
     roots: HashMap<ItemId, u64>,
-    sequences: HashMap<ItemId, (Weak<Sequence>, u64)>,
+    sequences: HashMap<ItemId, SequenceSnapshot>,
+}
+
+struct SequenceSnapshot {
+    sequence: Weak<Sequence>,
+    revision: u64,
+    // Outer edits can change a descendant without changing this sequence. Revisit
+    // each distinct dependency, not every cut or keyframe in the unchanged sequence.
+    sources: Box<[ItemId]>,
 }
 
 struct HashWriter(DefaultHasher);
@@ -36,7 +46,7 @@ impl Revisions {
             self.project = Arc::downgrade(project);
             self.proxies = proxies;
             self.roots.clear();
-            self.sequences.retain(|id, _| project.items.contains_key(id));
+            self.sequences.retain(|id, snapshot| snapshot.sequence.strong_count() > 0 && project.items.contains_key(id));
         }
         if let Some(revision) = self.roots.get(&root) {
             return Ok(*revision);
@@ -51,28 +61,35 @@ impl Revisions {
                 continue;
             }
             // Iterative traversal, including malformed/cyclic projects, with bounded work.
-            if seen.len() > 100_000 {
+            if seen.len() > MAX_SOURCES {
                 return Err("too many nested camera sources".into());
             }
             id.hash(&mut hash.0);
             let Some(item) = project.item(id) else { continue };
             match &item.kind {
                 ItemKind::Sequence(sequence) => {
-                    let revision = match self.sequences.get(&id) {
-                        Some((snapshot, revision)) if snapshot.ptr_eq(&Arc::downgrade(sequence)) => *revision,
-                        _ => {
+                    let weak = Arc::downgrade(sequence);
+                    let snapshot = match self.sequences.entry(id) {
+                        Entry::Occupied(entry) if entry.get().sequence.ptr_eq(&weak) => entry.into_mut(),
+                        entry => {
+                            let mut sources = BTreeSet::new();
+                            for clip in sequence.video_tracks.iter().flat_map(|track| &track.items) {
+                                sources.insert(clip.item);
+                                if sources.len() > MAX_SOURCES {
+                                    return Err("too many nested camera sources".into());
+                                }
+                            }
                             let mut own = HashWriter(DefaultHasher::new());
                             serde_json::to_writer(&mut own, sequence).map_err(|e| e.to_string())?;
-                            let revision = own.0.finish();
-                            self.sequences.insert(id, (Arc::downgrade(sequence), revision));
-                            revision
+                            let snapshot = SequenceSnapshot { sequence: weak, revision: own.0.finish(), sources: sources.into_iter().collect() };
+                            entry.insert_entry(snapshot).into_mut()
                         }
                     };
-                    revision.hash(&mut hash.0);
-                    for track in &sequence.video_tracks {
-                        for clip in &track.items {
-                            pending.insert(clip.item);
-                            if pending.len() > 100_000 {
+                    snapshot.revision.hash(&mut hash.0);
+                    for &dependency in &snapshot.sources {
+                        if !seen.contains(&dependency) {
+                            pending.insert(dependency);
+                            if pending.len() > MAX_SOURCES {
                                 return Err("too many nested camera sources".into());
                             }
                         }
@@ -125,6 +142,31 @@ mod tests {
         assert_ne!(revisions.get(&project, source, false).unwrap(), original, "nested source edit must invalidate");
         assert_eq!(revisions.get(&before, source, false).unwrap(), original, "Undo restores the content revision");
         assert_ne!(revisions.get(&before, source, true).unwrap(), original, "proxy mode has its own frames");
+    }
+
+    #[test]
+    fn repeated_cuts_share_one_dependency_and_relinking_replaces_it() {
+        let (mut project, source, camera, _) = nested_project();
+        let p = Arc::make_mut(&mut project);
+        let replacement = p.new_sequence("other", SequenceSettings::default(), 1, 0, None);
+        let rate = FrameRate::FPS_24;
+        for i in 1..64 {
+            let clip = p.make_track_item(camera, TrackKind::Video, rate.tick_of(i * 48), TimeRange::new(Tick::ZERO, rate.tick_of(48)), rate).unwrap();
+            p.sequence_mut(source).unwrap().video_tracks[0].items.push(clip);
+        }
+        let mut revisions = Revisions::default();
+        let original = revisions.get(&project, source, false).unwrap();
+        assert_eq!(&*revisions.sequences[&source].sources, &[camera]);
+        for clip in &mut Arc::make_mut(&mut project).sequence_mut(source).unwrap().video_tracks[0].items {
+            clip.item = replacement;
+        }
+        let relinked = revisions.get(&project, source, false).unwrap();
+        assert_ne!(original, relinked);
+        assert_eq!(&*revisions.sequences[&source].sources, &[replacement]);
+        Arc::make_mut(&mut project).sequence_mut(camera).unwrap().settings.width = 640;
+        assert_eq!(revisions.get(&project, source, false).unwrap(), relinked);
+        Arc::make_mut(&mut project).sequence_mut(replacement).unwrap().settings.width = 640;
+        assert_ne!(revisions.get(&project, source, false).unwrap(), relinked);
     }
 
     #[test]

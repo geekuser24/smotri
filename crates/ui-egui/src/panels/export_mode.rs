@@ -11,6 +11,7 @@
 //! Automation ids: `export.fileName`, `export.location`, `export.preset`, `export.preset.more`,
 //! `export.format`, `export.section.<video|audio|multiplexer|captions|effects|metadata>`,
 //! `export.video.*`, `export.audio.*`, `export.effects.*`, `export.metadata.*`, `export.range`,
+//! `export.sizeLimit.enabled`, `export.sizeLimit.mb`, `export.sizeLimit.error`,
 //! `export.scaling`, `export.summary`, `export.estimate`, `export.sendToQueue`, `export.button`,
 //! `export.queue.start|stop|clear`, `export.queue.item.<id>` and `….<id>.<up|down|cancel|retry|remove>`;
 //! Preset Manager: `presetManager.search`, `presetManager.favoritesOnly`,
@@ -26,7 +27,7 @@ use filmcraft_engine::export::{
     AudioCodec, BitrateMode, ExportSettings, ExrCompression, FieldOrder, Format, GpuRendering, H264Profile, HardwareEncoding, Multiplexer, MxfVideoCodec,
     Placement, SampleFormat, Scaling, TextOverlay, builtin_presets, format_bytes,
 };
-use filmcraft_engine::time::{FrameRate, Tick};
+use filmcraft_engine::time::{FrameRate, Tick, TimeRange};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -42,6 +43,9 @@ pub struct ExportUi {
     /// The preset the settings came from ("Custom" once edited).
     pub preset: String,
     pub settings: ExportSettings,
+    /// Only the settings overridden by automatic rate control. Keep them through ui.set merges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual_encoding: Option<ManualEncoding>,
     /// File name without extension, and the folder.
     pub file_name: String,
     pub location: String,
@@ -67,6 +71,7 @@ impl Default for ExportUi {
         ExportUi {
             preset: DEFAULT_PRESET.into(),
             settings: preset,
+            manual_encoding: None,
             file_name: String::new(),
             location: String::new(),
             range: "entire".into(),
@@ -78,6 +83,76 @@ impl Default for ExportUi {
             quick_open: false,
             quick_path: String::new(),
             quick_preset: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManualEncoding {
+    bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    adaptive_bitrate: Option<f32>,
+    bitrate_mode: BitrateMode,
+    hardware_encoding: HardwareEncoding,
+    codec: AudioCodec,
+    audio_kbps: u32,
+    channels: u32,
+}
+
+impl ManualEncoding {
+    fn capture(s: &ExportSettings) -> Self {
+        Self {
+            bitrate_kbps: s.bitrate_kbps,
+            max_bitrate_kbps: s.max_bitrate_kbps,
+            adaptive_bitrate: s.adaptive_bitrate,
+            bitrate_mode: s.bitrate_mode,
+            hardware_encoding: s.hardware_encoding,
+            codec: s.audio.codec,
+            audio_kbps: s.audio.bitrate_kbps,
+            channels: s.audio.channels,
+        }
+    }
+
+    fn restore(self, s: &mut ExportSettings) {
+        s.bitrate_kbps = self.bitrate_kbps;
+        s.max_bitrate_kbps = self.max_bitrate_kbps;
+        s.adaptive_bitrate = self.adaptive_bitrate;
+        s.bitrate_mode = self.bitrate_mode;
+        s.hardware_encoding = self.hardware_encoding;
+        s.audio.codec = self.codec;
+        s.audio.bitrate_kbps = self.audio_kbps;
+        s.audio.channels = self.channels;
+    }
+}
+
+impl ExportUi {
+    /// A format change via ui.set bypasses the format combo. Never carry the H.264 limit into another container.
+    fn sync_size_limit(&mut self, q: &filmcraft_engine::project::Sequence) -> bool {
+        if self.settings.format != Format::H264 {
+            self.settings.target_size_bytes = None;
+        }
+        if self.settings.target_size_bytes.is_none() {
+            if let Some(manual) = self.manual_encoding.take() {
+                manual.restore(&mut self.settings);
+            }
+            return true;
+        }
+        let manual = *self.manual_encoding.get_or_insert_with(|| ManualEncoding::capture(&self.settings));
+        // Recompute from the user's values, including after an invalid limit or a change to Export Audio.
+        manual.restore(&mut self.settings);
+        let range = range_ticks(self, q);
+        self.settings.fit_size_limit_for_range(q.settings.frame_rate, range).is_ok()
+    }
+
+    /// Presets keep the limit and the manual controls, never the transient rates of the current timeline.
+    fn preset_settings(&self) -> Value {
+        if let Some(manual) = self.manual_encoding {
+            let mut s = self.settings.clone();
+            manual.restore(&mut s);
+            settings_json(&s)
+        } else {
+            settings_json(&self.settings)
         }
     }
 }
@@ -117,6 +192,7 @@ fn settings_json(s: &ExportSettings) -> Value {
 pub fn apply_preset(app: &mut FilmcraftApp, name: &str) -> bool {
     match app.session.export_presets.find(name) {
         Some(p) => {
+            app.ui.export.manual_encoding = None;
             app.ui.export.settings = p.settings;
             app.ui.export.preset = p.name;
             true
@@ -173,17 +249,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     sync_sequence(app);
     if let Some(q) = app.session.active_sequence() {
-        let (a, b) = range_ticks(&app.ui.export, q);
-        let _ = app.ui.export.settings.fit_size_limit(b - a);
+        // The details panel reports invalid ranges and limits.
+        app.ui.export.sync_size_limit(q);
     }
-    let before = settings_json(&app.ui.export.settings);
+    let before = (app.ui.export.preset != CUSTOM).then(|| settings_json(&app.ui.export.settings));
     queue_column(app, ui, left);
     settings_column(app, ui, mid);
     preview_column(app, ui, right, seq_id);
     // editing any setting turns the preset into "Custom"
-    if settings_json(&app.ui.export.settings) != before
-        && app.ui.export.preset != CUSTOM
-        && app.session.export_presets.find(&app.ui.export.preset).is_none_or(|p| settings_json(&p.settings) != settings_json(&app.ui.export.settings))
+    if app.ui.export.preset != CUSTOM
+        && before.as_ref().is_none_or(|v| *v != settings_json(&app.ui.export.settings))
+        && app.session.export_presets.find(&app.ui.export.preset).is_none_or(|p| settings_json(&p.settings) != app.ui.export.preset_settings())
     {
         app.ui.export.preset = CUSTOM.into();
     }
@@ -273,18 +349,20 @@ fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let has_ready = items.iter().any(|i| i["status"] == "ready");
     let foot = Rect::from_min_max(pos2(rect.min.x + 8.0, rect.max.y - 34.0), pos2(rect.max.x - 8.0, rect.max.y - 6.0));
     let mut f = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let r = f.add_enabled(!running && has_ready, egui::Button::new(tl!("Start Queue")));
+    f.spacing_mut().item_spacing.x = 5.0;
+    f.spacing_mut().button_padding.x = 5.0;
+    let control = |text| egui::Button::new(egui::RichText::new(text).size(11.5)).truncate().min_size(vec2(0.0, 24.0));
+    let r = f.add_enabled(!running && has_ready, control(tl!("Start Queue")));
     reg.add("export.queue.start", r.rect, "Start Queue");
     if r.clicked() {
         action = Some(("export.queue.start", json!({})));
     }
-    let r = f.add_enabled(running, egui::Button::new(tl!("Stop")));
+    let r = f.add_enabled(running, control(tl!("Stop")));
     reg.add("export.queue.stop", r.rect, "Stop");
     if r.clicked() {
         action = Some(("export.queue.stop", json!({})));
     }
-    let r =
-        f.add_enabled(items.iter().any(|i| matches!(i["status"].as_str(), Some("done" | "failed" | "cancelled"))), egui::Button::new(tl!("Clear Finished")));
+    let r = f.add_enabled(items.iter().any(|i| matches!(i["status"].as_str(), Some("done" | "failed" | "cancelled"))), control(tl!("Clear Finished")));
     reg.add("export.queue.clear", r.rect, "Clear Finished");
     if r.clicked() {
         action = Some(("export.queue.clear", json!({})));
@@ -301,12 +379,14 @@ fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 // middle: settings
 // ---------------------------------------------------------------------------------------------
 
-const LABEL_W: f32 = 132.0;
+fn label_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() * 0.34).clamp(110.0, 202.0)
+}
 
 /// A labelled settings row.
 fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(LABEL_W, 20.0), egui::Label::new(egui::RichText::new(label).color(t.text_dim).size(12.0)).truncate());
+        ui.add_sized(vec2(label_width(ui), 20.0), egui::Label::new(egui::RichText::new(label).color(t.text_dim).size(12.0)).truncate()).on_hover_text(label);
         add(ui)
     })
     .inner
@@ -564,7 +644,7 @@ fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             reg.add("export.preset", r.response.rect, ex.preset.clone());
         });
         ui.horizontal(|ui| {
-            ui.add_space(LABEL_W + 8.0);
+            ui.add_space(label_width(ui) + 8.0);
             let r = ui.link(tl!("More presets…"));
             reg.add("export.preset.more", r.rect, "More presets…");
             if r.clicked() {
@@ -578,7 +658,8 @@ fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 let f = Format::ALL[i];
                 if f != ex.settings.format {
                     // a format switch starts from that format's defaults (keeping size / rate / range)
-                    let keep = ex.settings.clone();
+                    ex.manual_encoding = None;
+                    let keep = std::mem::take(&mut ex.settings);
                     ex.settings = ExportSettings {
                         format: f,
                         frame_size: keep.frame_size,
@@ -786,6 +867,9 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                 });
             }
             row(ui, t, tl!("Bitrate Encoding"), |ui| {
+                if s.target_size_bytes.is_some() {
+                    ui.disable();
+                }
                 // a hardware encoder has one pass and no constant-quality mode: H.265 offers neither
                 let o = [BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Vbr2Pass, BitrateMode::Crf];
                 let labels: Vec<(String, bool)> =
@@ -796,6 +880,9 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
             });
             if s.bitrate_mode == BitrateMode::Crf {
                 row(ui, t, tl!("Quality (CRF)"), |ui| {
+                    if s.target_size_bytes.is_some() {
+                        ui.disable();
+                    }
                     let mut crf = if s.crf.is_finite() { f64::from(s.crf) } else { f64::from(filmcraft_engine::export::DEFAULT_CRF) };
                     if drag(ui, reg, "export.video.crf", &mut crf, 0.0..=51.0, 0.1, "", 0) {
                         s.crf = crf.round() as f32;
@@ -803,6 +890,9 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                 });
             } else if let Some(bpp) = s.adaptive_bitrate {
                 row(ui, t, tl!("Target Bitrate"), |ui| {
+                    if s.target_size_bytes.is_some() {
+                        ui.disable();
+                    }
                     ui.label(egui::RichText::new(tlf!("Adaptive ({bpp} bits per pixel)", bpp)).size(12.0));
                     let r = ui.small_button(tl!("Set"));
                     reg.add("export.video.fixedBitrate", r.rect, "Set a fixed bitrate");
@@ -812,15 +902,27 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                 });
             } else {
                 row(ui, t, tl!("Target Bitrate"), |ui| {
+                    if s.target_size_bytes.is_some() {
+                        ui.disable();
+                    }
                     let mut mbps = s.bitrate_kbps as f64 / 1000.0;
-                    if drag(ui, reg, "export.video.target", &mut mbps, 0.1..=800.0, 0.1, " Mbps", 1) {
+                    if s.target_size_bytes.is_some() {
+                        let r = ui.label(tlf!("{rate} Mbps", rate = format!("{mbps:.3}")));
+                        reg.add("export.video.target", r.rect, mbps.to_string());
+                    } else if drag(ui, reg, "export.video.target", &mut mbps, 0.1..=800.0, 0.1, " Mbps", 1) {
                         s.bitrate_kbps = (mbps * 1000.0).round() as u32;
                     }
                 });
                 if s.bitrate_mode != BitrateMode::Cbr {
                     row(ui, t, tl!("Maximum Bitrate"), |ui| {
-                        let mut mbps = s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps * 3 / 2) as f64 / 1000.0;
-                        if drag(ui, reg, "export.video.max", &mut mbps, 0.1..=1000.0, 0.1, " Mbps", 1) {
+                        if s.target_size_bytes.is_some() {
+                            ui.disable();
+                        }
+                        let mut mbps = s.max_bitrate_kbps.unwrap_or_else(|| s.bitrate_kbps.saturating_add(s.bitrate_kbps / 2)) as f64 / 1000.0;
+                        if s.target_size_bytes.is_some() {
+                            let r = ui.label(tlf!("{rate} Mbps", rate = format!("{mbps:.3}")));
+                            reg.add("export.video.max", r.rect, mbps.to_string());
+                        } else if drag(ui, reg, "export.video.max", &mut mbps, 0.1..=1000.0, 0.1, " Mbps", 1) {
                             s.max_bitrate_kbps = Some((mbps * 1000.0).round() as u32);
                         }
                     });
@@ -843,6 +945,9 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
             // H.265 and AV1 have only hardware encoders: choosing the format is the opt-in.
             if !hevc {
                 row(ui, t, tl!("Hardware Encoding"), |ui| {
+                    if s.target_size_bytes.is_some() {
+                        ui.disable();
+                    }
                     let mut on = s.hardware_encoding == HardwareEncoding::Auto;
                     if check(ui, reg, "export.video.hardwareEncoding", &mut on, tl!("Use the hardware encoder when available")) {
                         s.hardware_encoding = if on { HardwareEncoding::Auto } else { HardwareEncoding::Off };
@@ -926,6 +1031,9 @@ fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         }
     }
     row(ui, t, tl!("Audio Format"), |ui| {
+        if s.target_size_bytes.is_some() {
+            ui.disable();
+        }
         let fixed = audio_only || s.format.is_mxf();
         let cur = match s.audio_codec() {
             AudioCodec::Aac => "AAC",
@@ -953,6 +1061,9 @@ fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         }
     });
     row(ui, t, tl!("Channels"), |ui| {
+        if s.target_size_bytes.is_some() {
+            ui.disable();
+        }
         let names = [tl!("Mono"), tl!("Stereo"), "5.1"];
         let cur = match s.audio.channels {
             1 => names[0],
@@ -965,9 +1076,12 @@ fn audio_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
     });
     if s.audio_codec() == AudioCodec::Aac {
         row(ui, t, tl!("Audio Bitrate"), |ui| {
+            if s.target_size_bytes.is_some() {
+                ui.disable();
+            }
             let rates = [128u32, 160, 192, 256, 320];
-            let labels: Vec<(String, bool)> = rates.iter().map(|r| (format!("{r} kbps"), true)).collect();
-            if let Some(i) = combo(ui, reg, "export.audio.bitrate", &format!("{} kbps", s.audio.bitrate_kbps), &labels, 120.0) {
+            let labels: Vec<(String, bool)> = rates.iter().map(|r| (tlf!("{rate} kbps", rate = r), true)).collect();
+            if let Some(i) = combo(ui, reg, "export.audio.bitrate", &tlf!("{rate} kbps", rate = s.audio.bitrate_kbps), &labels, 120.0) {
                 s.audio.bitrate_kbps = rates[i];
             }
         });
@@ -1087,7 +1201,9 @@ pub(crate) const RANGES: [(&str, &str); 4] = [("entire", "Entire Source"), ("inO
 fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, seq_id: filmcraft_engine::project::ItemId) {
     let t = app.tokens;
     let mut reg = Reg::default();
-    let Some(q) = app.session.active_sequence().cloned() else { return };
+    // Hold the shared project while drawing. Deep-cloning a sequence here copies every clip on every frame.
+    let project = app.session.project.clone();
+    let Some(q) = project.sequence(seq_id) else { return };
     let rate = q.settings.frame_rate;
     // preview (aspect of the output frame)
     let r = app.ui.export.settings.resolve(q.settings.width, q.settings.height, rate, q.settings.sample_rate);
@@ -1097,7 +1213,6 @@ fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, seq_id:
     if app.ui.export.settings.has_video() {
         let frame = rate.frame_at(app.session.playhead());
         let key = FrameKey { target: Target::Sequence(seq_id), frame, size: 500, revision: app.session.revision, draft: false };
-        let project = app.session.project.clone();
         app.frames.request(key, rate.tick_of(frame), 0.5, &project, 0);
         if let Some(img) = app.frames.get(&key) {
             let ctx = ui.ctx().clone();
@@ -1123,22 +1238,38 @@ fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, seq_id:
             .id_salt("export-right"),
     );
     let details_height = child.available_height();
-    egui::ScrollArea::vertical().id_salt("export-details-scroll").max_height(details_height).show(&mut child, |child| {
-        export_details(app, child, &q, &mut reg);
-    });
+    let valid = egui::ScrollArea::vertical()
+        .id_salt("export-details-scroll")
+        .max_height(details_height)
+        .show(&mut child, |child| export_details(app, child, q, &mut reg))
+        .inner;
 
     // buttons
     let go = Rect::from_min_size(pos2(rect.max.x - 120.0, rect.max.y - 44.0), vec2(104.0, 30.0));
     let queue = Rect::from_min_size(pos2(go.min.x - 174.0, go.min.y), vec2(164.0, 30.0));
-    let qresp = ui.interact(queue, egui::Id::new("export-queue-send"), Sense::click());
-    ui.painter().rect_stroke(queue, 15.0, egui::Stroke::new(1.0, if qresp.hovered() { t.text } else { t.text_dim }), egui::StrokeKind::Inside);
-    ui.painter().text(queue.center(), Align2::CENTER_CENTER, tl!("Send to Queue"), Tokens::semibold(12.5), t.text);
+    let sense = if valid { Sense::click() } else { Sense::hover() };
+    let qresp = ui.interact(queue, egui::Id::new("export-queue-send"), sense);
+    ui.painter().rect_stroke(queue, 15.0, egui::Stroke::new(1.0, if valid && qresp.hovered() { t.text } else { t.text_dim }), egui::StrokeKind::Inside);
+    ui.painter().text(queue.center(), Align2::CENTER_CENTER, tl!("Send to Queue"), Tokens::semibold(12.5), if valid { t.text } else { t.text_dim });
     reg.add("export.sendToQueue", queue, "Send to Queue");
-    let resp = ui.interact(go, egui::Id::new("export-go"), Sense::click());
-    ui.painter().rect_filled(go, 15.0, if resp.hovered() { t.accent_hover } else { t.accent });
+    let resp = ui.interact(go, egui::Id::new("export-go"), sense);
+    ui.painter().rect_filled(
+        go,
+        15.0,
+        if !valid {
+            t.text_dim
+        } else if resp.hovered() {
+            t.accent_hover
+        } else {
+            t.accent
+        },
+    );
     ui.painter().text(go.center(), Align2::CENTER_CENTER, tl!("Export"), Tokens::semibold(13.0), Color32::WHITE);
     reg.add("export.button", go, "Export");
     reg.flush(app);
+    if !valid {
+        return;
+    }
     if resp.clicked() {
         let r = app.session.execute("file.exportMedia", export_params(app));
         match r {
@@ -1159,7 +1290,7 @@ fn preview_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, seq_id:
     }
 }
 
-fn export_details(app: &mut FilmcraftApp, child: &mut egui::Ui, q: &filmcraft_engine::project::Sequence, reg: &mut Reg) {
+fn export_details(app: &mut FilmcraftApp, child: &mut egui::Ui, q: &filmcraft_engine::project::Sequence, reg: &mut Reg) -> bool {
     let t = app.tokens;
     let rate = q.settings.frame_rate;
     let ex = &mut app.ui.export;
@@ -1189,8 +1320,48 @@ fn export_details(app: &mut FilmcraftApp, child: &mut egui::Ui, q: &filmcraft_en
         });
     }
     // summary
+    let mut valid = ex.sync_size_limit(q);
     let range = range_ticks(ex, q);
-    let sum = ex.settings.summary(q.settings.width, q.settings.height, rate, q.settings.sample_rate, range.1 - range.0);
+    let duration = if valid && ex.settings.target_size_bytes.is_some() {
+        // A partial frame still occupies a full frame in the encoded output.
+        let fps = ex.settings.frame_rate.unwrap_or(rate);
+        let (first, end) = filmcraft_engine::export::frame_span(fps, range);
+        fps.tick_of(end) - fps.tick_of(first)
+    } else {
+        range.duration
+    };
+    let mut sum = ex.settings.summary(q.settings.width, q.settings.height, rate, q.settings.sample_rate, duration);
+    // Format the automatic summary from structured values so translated labels and units match the controls.
+    if valid && ex.settings.target_size_bytes.is_some() {
+        let s = &ex.settings;
+        let r = s.resolve(q.settings.width, q.settings.height, rate, q.settings.sample_rate);
+        let par = s.pixel_aspect.map_or(1.0, |(n, d)| f64::from(n.max(1)) / f64::from(d.max(1)));
+        let level = s.h264_level.map(|l| format!("L{}.{}", l / 10, l % 10)).unwrap_or_else(|| tl!("Auto").into());
+        sum.video = tlf!(
+            "{w}×{h} ({par}), {fps} fps, {field}, {profile} ({level}), {mode}, target {target} Mbps, max {max} Mbps, keyframe interval {frames}",
+            w = r.width,
+            h = r.height,
+            par = format!("{par:.2}"),
+            fps = r.rate.label(),
+            field = crate::i18n::t(s.field_order.label()),
+            profile = crate::i18n::t(s.h264_profile.label()),
+            level,
+            mode = crate::i18n::t(s.bitrate_mode.label()),
+            target = format!("{:.3}", f64::from(r.target_kbps) / 1000.0),
+            max = format!("{:.3}", f64::from(r.max_kbps) / 1000.0),
+            frames = r.keyint
+        );
+        sum.audio = if s.has_audio() {
+            tlf!(
+                "AAC, {rate} kbps, {hz} Hz, {channels}",
+                rate = s.audio.bitrate_kbps,
+                hz = r.sample_rate,
+                channels = if r.channels == 1 { tl!("Mono") } else { tl!("Stereo") }
+            )
+        } else {
+            tl!("No audio").into()
+        };
+    }
     child.add_space(8.0);
     let resp = egui::Frame::NONE
         .fill(t.field_bg)
@@ -1223,20 +1394,18 @@ fn export_details(app: &mut FilmcraftApp, child: &mut egui::Ui, q: &filmcraft_en
                 line(
                     ui,
                     "Range",
-                    &format!(
-                        "{} ({:.2} s)",
-                        crate::i18n::t(RANGES.iter().find(|(k, _)| *k == ex.range).map(|x| x.1).unwrap_or("")),
-                        (range.1 - range.0).seconds()
-                    ),
+                    &format!("{} ({:.2} s)", crate::i18n::t(RANGES.iter().find(|(k, _)| *k == ex.range).map(|x| x.1).unwrap_or("")), range.duration.seconds()),
                 );
             });
         })
         .response;
     reg.add("export.summary", resp.rect, sum.video.clone());
     child.add_space(4.0);
-    let est = child.label(egui::RichText::new(tlf!("Estimated file size: {size}", size = format_bytes(sum.estimated_bytes))).color(t.text_dim));
-    reg.add("export.estimate", est.rect, sum.estimated_size.clone());
+    let estimate = if valid { format_bytes(sum.estimated_bytes) } else { "—".into() };
+    let est = child.label(egui::RichText::new(tlf!("Estimated file size: {size}", size = estimate)).color(t.text_dim));
+    reg.add("export.estimate", est.rect, estimate);
     let supported = ex.settings.format == Format::H264;
+    let previous = ex.settings.target_size_bytes;
     child.horizontal(|ui| {
         let mut enabled = ex.settings.target_size_bytes.is_some();
         let toggle = ui.add_enabled(supported || enabled, egui::Checkbox::new(&mut enabled, tl!("Compress to")));
@@ -1253,28 +1422,35 @@ fn export_details(app: &mut FilmcraftApp, child: &mut egui::Ui, q: &filmcraft_en
             }
         }
     });
+    if ex.settings.target_size_bytes != previous {
+        valid = ex.sync_size_limit(q);
+        child.ctx().request_repaint();
+    }
     if ex.settings.target_size_bytes.is_some() {
         child.small(tl!("H.264, two passes; AAC mono/stereo. Maximum size, not exact. Quality may decrease."));
-        if ex.settings.fit_size_limit(range.1 - range.0).is_err() {
-            child.colored_label(Color32::LIGHT_RED, tl!("Increase the size limit, shorten the range, or select H.264."));
+        if !valid {
+            let why = tl!("Increase the size limit, shorten the range, or select H.264.");
+            let label = child.colored_label(Color32::LIGHT_RED, why);
+            reg.add("export.sizeLimit.error", label.rect, why);
         }
     } else if !supported {
         child.small(tl!("Size limit is available for H.264."));
     }
+    valid
 }
 
 /// The export range in sequence ticks (for the summary).
-fn range_ticks(ex: &ExportUi, q: &filmcraft_engine::project::Sequence) -> (Tick, Tick) {
+fn range_ticks(ex: &ExportUi, q: &filmcraft_engine::project::Sequence) -> TimeRange {
     let fd = q.settings.frame_rate.frame_duration();
     let end = q.duration().max(fd);
     match ex.range.as_str() {
         "inOut" => {
             let a = q.mark_in.unwrap_or(Tick::ZERO);
-            (a, q.mark_out.map(|o| o + fd).unwrap_or(end).max(a + fd))
+            TimeRange::from_bounds(a, q.mark_out.map(|o| o + fd).unwrap_or(end).max(a + fd))
         }
-        "workArea" => q.work_area.map(|w| (w.start, w.end())).unwrap_or((Tick::ZERO, end)),
-        "custom" => (Tick::from_seconds_f64(ex.custom_start.max(0.0)), Tick::from_seconds_f64(ex.custom_end.max(ex.custom_start + 0.001))),
-        _ => (Tick::ZERO, end),
+        "workArea" => q.work_area.unwrap_or(TimeRange::new(Tick::ZERO, Tick::ZERO)),
+        "custom" => TimeRange::from_bounds(Tick::from_seconds_f64(ex.custom_start), Tick::from_seconds_f64(ex.custom_end)),
+        _ => TimeRange::new(Tick::ZERO, end),
     }
 }
 
@@ -1359,7 +1535,7 @@ fn preset_manager(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 let r = ui.add_enabled(!m.save_name.trim().is_empty(), egui::Button::new(tl!("Save")));
                 reg.add("presetManager.save", r.rect, "Save");
                 if r.clicked() {
-                    cmd = Some(("export.presets.save", json!({"name": m.save_name.trim(), "settings": settings_json(&app.ui.export.settings)})));
+                    cmd = Some(("export.presets.save", json!({"name": m.save_name.trim(), "settings": app.ui.export.preset_settings()})));
                     m.selected = m.save_name.trim().to_string();
                 }
             });

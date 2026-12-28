@@ -805,6 +805,29 @@ fn grid_pages_decode_only_their_angles_at_reduced_resolution() {
 }
 
 #[test]
+fn preview_borrows_targeted_clip_and_falls_back_in_view_order() {
+    let (mut s, src) = many_angles(3);
+    s.execute("timeline.place", json!({"item": src.0, "track": "V2", "frame": 0})).unwrap();
+    let edit = s.state.active_sequence.unwrap();
+    let high = s.active_sequence().unwrap().video_tracks[1].id;
+    let check = |s: &Session, index: usize| {
+        let (track, clip) = crate::multicam::multicam_clip_ref_at(s, Tick::ZERO).unwrap();
+        let expected = &s.active_sequence().unwrap().video_tracks[index];
+        assert_eq!(track, expected.id);
+        assert!(std::ptr::eq(clip, &expected.items[0]));
+    };
+    s.state.multicam_view.top_down = false;
+    s.state.targeting.remove(&edit);
+    check(&s, 0);
+    s.state.targeting.entry(edit).or_default().targeted = vec![high];
+    check(&s, 1);
+    s.state.targeting.entry(edit).or_default().targeted.clear();
+    check(&s, 0);
+    s.state.multicam_view.top_down = true;
+    check(&s, 1);
+}
+
+#[test]
 fn selection_top_down_and_view_toggles() {
     let (mut s, src) = many_angles(3);
     // a second multi-camera clip of the same source stacked on V2

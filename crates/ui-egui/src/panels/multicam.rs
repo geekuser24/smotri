@@ -40,7 +40,7 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
             return Some(Ok(json!({"multicam": app.ui.program.multicam})));
         }
         "multicam.editCamerasDialog" => {
-            let Some(src) = filmcraft_engine::multicam::multicam_clip_at(&app.session, app.session.playhead()).map(|c| c.1.item) else {
+            let Some(src) = filmcraft_engine::multicam::multicam_clip_ref_at(&app.session, app.session.playhead()).map(|c| c.1.item) else {
                 return Some(Err("no multi-camera clip at the playhead".into()));
             };
             let cams = app.session.project.sequence(src).map(|q| q.cameras()).unwrap_or_default();
@@ -353,11 +353,13 @@ pub fn grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) {
     ui.painter().rect_filled(area, 0.0, t.panel_bg);
     app.auto.add("program.multicam.grid", area, "Multi-Camera");
     let playhead = app.session.playhead();
-    let info = filmcraft_engine::multicam::inspect_at(&app.session, playhead);
-    let Some(src) = info["source"].as_u64().map(ItemId) else {
+    let Some((_, clip)) = filmcraft_engine::multicam::multicam_clip_ref_at(&app.session, playhead) else {
         ui.painter().text(area.center(), Align2::CENTER_CENTER, tl!("No multi-camera clip at the playhead"), Tokens::ui(12.0), t.text_dim);
         return;
     };
+    let src = clip.item;
+    let mt = clip.source_time_at(playhead);
+    let current = clip.multicam.map(|m| m.angle as usize);
     let Some(q) = app.session.project.sequence(src) else { return };
     let cams = q.cameras();
     let shown = cams.shown_angles();
@@ -382,7 +384,6 @@ pub fn grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) {
         view.auto_quality,
         lay.per_page,
     ));
-    let mt = Tick(info["sourceTime"].as_i64().unwrap_or(0));
     let frame = rate.frame_at(mt);
     let target = Target::MulticamGrid(src, view.layout.unwrap_or(0) as u8, lay.page as u16);
     let key = FrameKey { target, frame, size: (scale * 1000.0) as u32, revision: grid_revision(app, src), draft: false };
@@ -403,7 +404,6 @@ pub fn grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) {
     if let Some(tex) = tex {
         ui.painter().image(tex, pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
-    let current = info["angle"].as_u64().map(|a| a as usize);
     let recording = app.session.mcrec.active();
     let mut click: Option<(usize, bool)> = None;
     for (k, &angle) in shown.iter().enumerate().skip(lay.first).take(lay.count) {
@@ -488,8 +488,9 @@ pub fn show_edit_cameras(app: &mut FilmcraftApp, ctx: &egui::Context) {
         return;
     };
     let rate = q.settings.frame_rate;
-    let mt = filmcraft_engine::multicam::inspect_at(&app.session, app.session.playhead())["sourceTime"].as_i64().unwrap_or(0);
-    let frame = rate.frame_at(Tick(mt));
+    let playhead = app.session.playhead();
+    let mt = filmcraft_engine::multicam::multicam_clip_ref_at(&app.session, playhead).map_or(Tick::ZERO, |(_, clip)| clip.source_time_at(playhead));
+    let frame = rate.frame_at(mt);
     let rev = grid_revision(app, src);
     let mut elems: Elems = Vec::new();
     let mut action: Option<&str> = None;
@@ -582,7 +583,7 @@ pub fn show_edit_cameras(app: &mut FilmcraftApp, ctx: &egui::Context) {
 pub fn on_play(app: &mut FilmcraftApp) {
     if app.ui.program.multicam && app.ui.multicam_record && !app.session.mcrec.active() && (app.playback.speed - 1.0).abs() < 1e-9 {
         let t = app.session.playhead();
-        if filmcraft_engine::multicam::multicam_clip_at(&app.session, t).is_some() {
+        if filmcraft_engine::multicam::multicam_clip_ref_at(&app.session, t).is_some() {
             let _ = app.session.execute("multicam.recordStart", json!({"time": t.0}));
         }
     }

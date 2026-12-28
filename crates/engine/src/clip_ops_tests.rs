@@ -229,6 +229,104 @@ fn remove_unused_and_consolidate_duplicates() {
 }
 
 #[test]
+fn duplicate_lands_in_the_bin_of_its_source() {
+    let mut s = demo();
+    let ocean = item_named(&s, "Ocean_Sunset.mp4");
+    let sequence = s.state.active_sequence.unwrap();
+    let in_root = |s: &Session, id: ItemId| s.project.root.parent_of(id) == Some(s.project.root.id);
+
+    // a root-level item still duplicates into the root
+    s.execute("project.moveToBin", json!({"items": [ocean.0], "bin": null})).unwrap();
+    assert!(in_root(&s, ocean));
+    s.execute("project.select", json!({"items": [ocean.0]})).unwrap();
+    let copy = ItemId(s.execute("edit.duplicate", json!({})).unwrap()["items"][0].as_u64().unwrap());
+    assert!(in_root(&s, copy), "a root-level item's copy stays in the root");
+
+    // a sequence inside a folder is duplicated into that folder, not the root
+    let bin = filmcraft_project::BinId(s.execute("file.newBin", json!({"name": "Cuts"})).unwrap()["bin"].as_u64().unwrap());
+    s.execute("project.moveToBin", json!({"items": [sequence.0, ocean.0], "bin": bin.0})).unwrap();
+    assert_eq!(s.project.root.parent_of(sequence), Some(bin));
+    s.execute("project.select", json!({"items": [sequence.0, ocean.0]})).unwrap();
+    let r = s.execute("edit.duplicate", json!({})).unwrap();
+    let copies: Vec<ItemId> = r["items"].as_array().unwrap().iter().map(|v| ItemId(v.as_u64().unwrap())).collect();
+    assert_eq!(copies.len(), 2);
+    for c in &copies {
+        assert_eq!(s.project.root.parent_of(*c), Some(bin), "the copy sits beside its source");
+    }
+
+    // one undo step removes the copies; they leave the folder with it
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(copies.iter().all(|c| s.project.item(*c).is_none() && s.project.root.parent_of(*c).is_none()));
+}
+
+#[test]
+fn duplicate_copies_an_items_metadata_and_split_marks_but_not_its_freeform_card() {
+    use crate::project_panel::{ARRANGEMENT_PREFIX, FREEFORM_POS, FREEFORM_STACK, is_freeform_key};
+    let mut s = demo();
+    let ocean = item_named(&s, "Ocean_Sunset.mp4");
+    let source = std::sync::Arc::make_mut(&mut s.project).item_mut(ocean).unwrap();
+    source.label = Label::Violet;
+    source.metadata.insert("Scene".into(), "12".into());
+    source.metadata.insert("Tape Name".into(), "A001".into());
+    source.metadata.insert("Lens".into(), "35mm".into());
+    source.metadata.insert(crate::keyboard::POSTER_FRAME_KEY.into(), TICKS_PER_SECOND.to_string());
+    source.metadata.insert(FREEFORM_POS.into(), "40,40".into());
+    source.metadata.insert(FREEFORM_STACK.into(), ocean.0.to_string());
+    source.metadata.insert(format!("{ARRANGEMENT_PREFIX}Selects"), "80,80".into());
+    source.split.audio_in = Some(Tick(TICKS_PER_SECOND));
+    let before = source.clone();
+
+    s.execute("project.select", json!({"items": [ocean.0]})).unwrap();
+    let copy = ItemId(s.execute("edit.duplicate", json!({})).unwrap()["items"][0].as_u64().unwrap());
+    let dup = s.project.item(copy).unwrap().clone();
+    assert_eq!(s.project.item(ocean), Some(&before), "the source is untouched");
+
+    let mut logged = before.metadata.clone();
+    logged.retain(|k, _| !is_freeform_key(k));
+    assert!(logged.len() < before.metadata.len(), "the source has a Freeform card");
+    assert_eq!(dup.metadata, logged, "log, custom and poster frame fields go with the copy; its Freeform card is its own");
+    assert!(!dup.split.is_empty() && dup.split == before.split, "split marks go with the copy");
+    assert_ne!(dup.id, before.id);
+    assert!(dup.created > before.created, "the copy is created after its source");
+    assert_eq!(dup.name, format!("{} Copy", before.name));
+    // whatever else an item carries (label, colour, content, a field added later) goes with the copy too
+    let unchanged =
+        filmcraft_project::ProjectItem { id: before.id, created: before.created, name: before.name.clone(), metadata: before.metadata.clone(), ..dup };
+    assert_eq!(unchanged, before, "the copy differs from its source only in its id, creation order, name and Freeform card");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.item(copy).is_none(), "one undo step removes the copy");
+    assert_eq!(s.project.item(ocean), Some(&before));
+}
+
+#[test]
+fn a_selection_left_from_a_closed_sequence_copy_never_clears_a_clip_from_the_original() {
+    // both copy the active sequence into a new item and leave the copy open
+    let duplicate = |s: &mut Session| {
+        s.execute("project.select", json!({"items": [s.state.active_sequence.unwrap().0]})).unwrap();
+        let copy = s.execute("edit.duplicate", json!({})).unwrap()["items"][0].as_u64().unwrap();
+        s.execute("sequence.open", json!({"item": copy})).unwrap();
+        ItemId(copy)
+    };
+    let simplify = |s: &mut Session| ItemId(s.execute("sequence.simplify", json!({})).unwrap()["sequence"].as_u64().unwrap());
+    for (name, make_copy) in [("Duplicate", &duplicate as &dyn Fn(&mut Session) -> ItemId), ("Simplify Sequence", &simplify)] {
+        let mut s = demo();
+        let original = s.state.active_sequence.unwrap();
+        let copy = make_copy(&mut s);
+        assert_eq!(s.state.active_sequence, Some(copy), "{name}: the copy is open");
+        let clip = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+        assert!(s.project.sequence(original).unwrap().find_item(clip).is_none(), "{name}: copied clips need fresh ids");
+        s.state.selection = vec![clip];
+        s.execute("sequence.close", json!({"item": copy.0})).unwrap();
+        assert_eq!(s.state.active_sequence, Some(original), "{name}: closing the copy goes back to the original");
+
+        let before = s.project.sequence(original).unwrap().clone();
+        let _ = s.execute("edit.clear", json!({}));
+        assert_eq!(s.project.sequence(original), Some(&before), "{name}: Clear acted on the original through a clip of the copy");
+    }
+}
+
+#[test]
 fn new_sequence_from_clip_bin_from_selection_and_offline_file() {
     let mut s = demo();
     assert!(s.execute("file.newSequenceFromClip", json!({})).is_err(), "nothing selected in the Project panel");

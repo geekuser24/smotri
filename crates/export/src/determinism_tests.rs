@@ -308,3 +308,48 @@ fn a_panic_while_rendering_ahead_is_an_error() {
         assert!(matches!(r, Err(ExportError::Encode(_))), "{:?}", r.map(|_| ()));
     });
 }
+
+#[test]
+fn pending_audio_retries_the_same_samples_including_the_final_group() {
+    struct PendingAudio<'a> {
+        inner: &'a SourceMap,
+        tone: ItemId,
+        pending: AtomicBool,
+    }
+    impl SourceProvider for PendingAudio<'_> {
+        fn source(&self, item: ItemId) -> Option<SharedSource> {
+            if item == self.tone && self.pending.swap(false, Ordering::SeqCst) {
+                filmcraft_media::pending::mark();
+                return None;
+            }
+            self.inner.source(item)
+        }
+    }
+
+    let (p, seq, m) = project();
+    let tone = p.sequence(seq).unwrap().audio_tracks[0].items[0].item;
+    let s = ExportSettings { path: tmp("audio-pending.mp4"), target_size_bytes: Some(1_000_000), ..Default::default() };
+    let reference = export_stepped(1, &s);
+    let flaky = PendingAudio { inner: &m, tone, pending: AtomicBool::new(true) };
+    let progress = Progress::default();
+    let mut ex = Exporter::new(p, seq, &s, &progress).unwrap();
+    ex.set_batch(1);
+    ex.set_overlap(false);
+    let mut pending = 0;
+    for _ in 0..100 {
+        match ex.step(&flaky, &progress).unwrap() {
+            Step::Pending => pending += 1,
+            Step::Progress => {
+                if progress.done.load(Ordering::Relaxed) == 48 {
+                    flaky.pending.store(true, Ordering::SeqCst);
+                }
+            }
+            Step::Done(_) => {
+                assert_eq!(pending, 2);
+                assert!(reference == std::fs::read(&s.path).unwrap(), "deferred audio shifted or truncated the exported track");
+                return;
+            }
+        }
+    }
+    panic!("pending audio did not recover");
+}

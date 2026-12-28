@@ -739,12 +739,30 @@ fn create_multicam(s: &mut Session, p: &Value) -> Result<Value> {
 /// Targeted tracks are searched first, then every video track; from the lowest track up, or from
 /// the topmost down with Multi-Camera Selection Top Down.
 pub fn multicam_clip_at(s: &Session, t: Tick) -> Option<(TrackId, TrackItem)> {
+    multicam_clip_ref_at(s, t).map(|(track, item)| (track, item.clone()))
+}
+
+/// Borrow the clip for preview without cloning keyframes, track targeting or command output.
+pub fn multicam_clip_ref_at(s: &Session, t: Tick) -> Option<(TrackId, &TrackItem)> {
     let q = s.active_sequence()?;
-    let tg = s.targeting().targeted;
-    let at = |tr: &Track| tr.item_at(t).filter(|i| i.multicam.is_some_and(|m| m.enabled) && s.project.sequence(i.item).is_some()).cloned();
-    let order: Vec<&Track> = if s.state.multicam_view.top_down { q.video_tracks.iter().rev().collect() } else { q.video_tracks.iter().collect() };
-    let targeted = order.iter().filter(|tr| tg.contains(&tr.id)).find_map(|tr| at(tr).map(|i| (tr.id, i)));
-    targeted.or_else(|| order.iter().find_map(|tr| at(tr).map(|i| (tr.id, i))))
+    // As in Session::targeting, an absent entry means every track is targeted.
+    let targeting = s.state.targeting.get(&s.state.active_sequence?);
+    let mut tracks = q.video_tracks.iter();
+    let mut fallback = None;
+    while let Some(track) = if s.state.multicam_view.top_down { tracks.next_back() } else { tracks.next() } {
+        let targeted = targeting.is_none_or(|tg| tg.targeted.contains(&track.id));
+        if !targeted && fallback.is_some() {
+            continue;
+        }
+        let Some(clip) = track.item_at(t).filter(|i| i.multicam.is_some_and(|m| m.enabled) && s.project.sequence(i.item).is_some()) else {
+            continue;
+        };
+        if targeted {
+            return Some((track.id, clip));
+        }
+        fallback = Some((track.id, clip));
+    }
+    fallback
 }
 
 /// Resolve `camera` (1-based, shown order) or `angle` (0-based) for the source of `clip`.
@@ -1111,14 +1129,14 @@ fn edit_cameras(s: &mut Session, p: &Value) -> Result<Value> {
 /// The multi-camera clip at the playhead (or `time`), for the Multi-Camera view and agents.
 pub fn inspect_at(s: &Session, t: Tick) -> Value {
     let rec = json!({"recording": s.mcrec.active(), "cuts": s.mcrec.cuts.iter().map(|c| json!({"time": c.time.0, "angle": c.angle})).collect::<Vec<_>>()});
-    let Some((track, clip)) = multicam_clip_at(s, t) else {
+    let Some((track, clip)) = multicam_clip_ref_at(s, t) else {
         return json!({"clip": null, "recorder": rec, "audioFollowsVideo": s.state.multicam_audio_follows_video});
     };
     let q = s.project.sequence(clip.item);
     let cams = q.map(|q| q.cameras()).unwrap_or_default();
     let audio_angle = s
         .active_sequence()
-        .map(|seq| audio_partners(seq, &clip))
+        .map(|seq| audio_partners(seq, clip))
         .and_then(|ps| ps.first().and_then(|c| s.active_sequence().and_then(|seq| seq.find_item(*c)).and_then(|x| x.1.multicam.map(|m| m.angle))));
     json!({
         "clip": clip.id.0,

@@ -1,6 +1,6 @@
 //! Bounded size-targeted H.264 exports. Only accepted files reach the destination.
 use crate::{AudioCodec, BitrateMode, ExportError, ExportSettings, Format, HardwareEncoding, Result};
-use filmcraft_time::Tick;
+use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,25 +17,50 @@ impl ExportSettings {
         Ok(())
     }
 
-    /// Fit video and AAC audio into a decimal-byte budget. Called again when the range changes.
+    /// Fit a duration starting at zero. Prefer fit_size_limit_for_range when the sequence rate is known.
     pub fn fit_size_limit(&mut self, duration: Tick) -> Result<()> {
+        self.fit_size_limit_for_range(FrameRate::FPS_30, TimeRange::new(Tick::ZERO, duration))
+    }
+
+    /// Use the same covered output frames in the UI, queue, control channel and encoder.
+    pub fn fit_size_limit_for_range(&mut self, sequence_rate: FrameRate, range: TimeRange) -> Result<()> {
         self.validate_size_limit()?;
         let Some(limit) = self.target_size_bytes else { return Ok(()) };
-        let seconds = duration.seconds();
-        if !seconds.is_finite() || seconds <= 0.0 {
+        crate::validate_range(range)?;
+        let rate = self.frame_rate.unwrap_or(sequence_rate);
+        if rate.num <= 0 || rate.den <= 0 || i128::from(rate.num) > 1000 * i128::from(rate.den) {
+            return Err(ExportError::Unsupported("output frame rate must be positive and at most 1000 fps".into()));
+        }
+        let (first, end) = crate::frame_span(rate, range);
+        let ticks = (rate.tick_of(end) - rate.tick_of(first)).0;
+        if ticks <= 0 {
             return Err(ExportError::Unsupported("Size-limited export requires a positive duration".into()));
         }
-        let total = (((limit as f64 * 0.96 - 32768.0) * 8.0 / seconds / 1000.0).floor()).min(1_000_000.0) as u32;
+        // Budget headers, variable sample tables, interleaving and a small rate-control margin.
+        // Count UTF-8 bytes directly, without allocating a second copy of the metadata on every UI frame.
+        let m = &self.metadata;
+        let tags = [&m.title, &m.creator, &m.copyright, &m.description, &m.comment].into_iter().fold(0u64, |sum, s| sum.saturating_add(s.trim().len() as u64));
+        let frames = end.saturating_sub(first) as u64;
+        let packets = if self.has_audio() {
+            let sr = self.audio.sample_rate.unwrap_or(48_000);
+            (u128::from(ticks as u64) * u128::from(sr)).div_ceil(TICKS_PER_SECOND as u128 * 1024) as u64
+        } else {
+            0
+        };
+        let overhead = (4096 + limit * 6 / 1000).saturating_add(tags).saturating_add(frames.saturating_mul(16)).saturating_add(packets.saturating_mul(4));
+        let payload = limit.saturating_sub(overhead);
+        let total = (u128::from(payload) * 8 * TICKS_PER_SECOND as u128 / (ticks as u128 * 1000)).min(1_000_000) as u32;
         let audio = if self.has_audio() {
-            if total >= 800 {
-                128
-            } else if total >= 500 {
-                96
-            } else if total >= 200 {
-                64
-            } else {
-                32
-            }
+            let stereo = match total {
+                12_000.. => 320,
+                8_000.. => 256,
+                4_000.. => 192,
+                800.. => 128,
+                500.. => 96,
+                200.. => 64,
+                _ => 32,
+            };
+            if self.audio.channels == 1 { (stereo / 2).max(32) } else { stereo }
         } else {
             0
         };
@@ -65,14 +90,18 @@ impl ExportSettings {
         Ok(())
     }
 
-    pub(crate) fn lower_size_bitrate(&mut self, actual: u64, limit: u64) -> bool {
-        if actual <= limit || actual == 0 {
+    /// AAC, tags and the container do not shrink with video bitrate. Use their measured cost
+    /// and leave more headroom on the final retry for clips with unusually expensive keyframes.
+    pub(crate) fn lower_size_bitrate(&mut self, actual: u64, limit: u64, video_bytes: u64, last: bool) -> bool {
+        if actual <= limit || video_bytes == 0 || video_bytes > actual || self.bitrate_kbps <= 100 {
             return false;
         }
-        let next = ((self.bitrate_kbps as f64 * (limit as f64 * 0.94 / actual as f64)).floor()) as u32;
-        if next < 100 || next >= self.bitrate_kbps {
+        let available = limit.saturating_sub(actual - video_bytes);
+        if available == 0 {
             return false;
         }
+        let margin = if last { 940 } else { 985 };
+        let next = (u128::from(self.bitrate_kbps) * u128::from(available) * margin / (u128::from(video_bytes) * 1000)).max(100) as u32;
         self.bitrate_kbps = next;
         self.max_bitrate_kbps = Some(next.saturating_mul(2));
         true

@@ -134,34 +134,69 @@ impl RateControl {
     }
 
     /// Plan a second pass from first-pass statistics.
-    pub fn plan_two_pass(stats: &PassStats, kbps: u32) -> RcKind {
-        let n = stats.frames.len().max(1);
+    pub fn plan_two_pass(stats: &PassStats, kbps: u32) -> Result<RcKind, crate::Error> {
+        let n = stats.frames.len();
+        if n == 0 || !stats.fps.is_finite() || stats.fps <= 0.0 {
+            return Err(crate::Error::InvalidConfig("second pass requires first-pass frames and a positive frame rate".into()));
+        }
         let target = kbps as f64 * 1000.0 * n as f64 / stats.fps;
-        let c: Vec<f64> = stats.frames.iter().map(|f| (f.bits as f64 * f.qscale).max(1.0)).collect();
-        let qs = |rf: f64| -> Vec<f64> {
-            stats.frames.iter().zip(&c).map(|(f, &ci)| (rf * ci.powf(1.0 - QCOMP) * type_factor(f.slice_type)).clamp(qp2qscale(0.0), qp2qscale(51.0))).collect()
+        if !target.is_finite() || target <= 0.0 {
+            return Err(crate::Error::InvalidConfig("invalid second-pass bit budget".into()));
+        }
+        // Reuse the three output buffers for the invariant terms of the search.
+        // Keep the frame type separate: folding it into the power changes rounding.
+        let reserve = |size| {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(size).map_err(|_| crate::Error::InvalidConfig("second-pass plan is too large to allocate".into()))?;
+            Ok::<Vec<f64>, crate::Error>(buf)
         };
-        let bits_for = |q: &[f64]| -> f64 { stats.frames.iter().zip(q).map(|(f, &qi)| f.bits as f64 * f.qscale / qi).sum() };
+        let mut plan = reserve(n)?;
+        let mut planned_bits = reserve(n)?;
+        let mut remaining_bits = reserve(n.saturating_add(1))?;
+        for frame in &stats.frames {
+            let weight = frame.bits as f64 * frame.qscale;
+            if frame.qscale <= 0.0 || !weight.is_finite() || !frame.cplx.is_finite() || frame.cplx < 0.0 {
+                return Err(crate::Error::InvalidConfig("invalid first-pass frame statistics".into()));
+            }
+            plan.push(weight.max(1.0).powf(1.0 - QCOMP));
+            planned_bits.push(weight);
+            remaining_bits.push(type_factor(frame.slice_type));
+        }
+        let (qmin, qmax) = (qp2qscale(0.0), qp2qscale(51.0));
+        let qscale = |rf: f64, power: f64, factor: f64| (rf * power * factor).clamp(qmin, qmax);
         // bisection on log(rf)
         let (mut lo, mut hi) = (-30.0f64, 30.0f64);
         for _ in 0..100 {
             let mid = 0.5 * (lo + hi);
-            if bits_for(&qs(mid.exp())) > target {
+            if mid == lo || mid == hi {
+                break;
+            }
+            let rf = mid.exp();
+            let bits: f64 = plan.iter().zip(&remaining_bits).zip(&planned_bits).map(|((&power, &factor), &weight)| weight / qscale(rf, power, factor)).sum();
+            if bits > target {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        let plan = qs((0.5 * (lo + hi)).exp());
-        let planned_bits: Vec<f64> = stats.frames.iter().zip(&plan).map(|(f, &q)| f.bits as f64 * f.qscale / q).collect();
-        let planned_total = planned_bits.iter().sum();
+        let rf = (0.5 * (lo + hi)).exp();
+        for ((q, bits), &factor) in plan.iter_mut().zip(&mut planned_bits).zip(&remaining_bits) {
+            *q = qscale(rf, *q, factor);
+            *bits /= *q;
+        }
+        let planned_total: f64 = planned_bits.iter().sum();
+        if !planned_total.is_finite() {
+            return Err(crate::Error::InvalidConfig("first-pass statistics exceed the supported bit range".into()));
+        }
         // `remaining_bits[i]` is the inclusive suffix for frame `i`; retain an
         // empty suffix so callers can index it without a special case.
-        let mut remaining_bits = vec![0.0; planned_bits.len() + 1];
-        for i in (0..planned_bits.len()).rev() {
-            remaining_bits[i] = remaining_bits[i + 1] + planned_bits[i];
+        let mut suffix = 0.0;
+        for (remaining, &bits) in remaining_bits.iter_mut().zip(&planned_bits).rev() {
+            suffix += bits;
+            *remaining = suffix;
         }
-        RcKind::TwoPass { kbps, plan, planned_bits, planned_total, remaining_bits }
+        remaining_bits.push(0.0);
+        Ok(RcKind::TwoPass { kbps, plan, planned_bits, planned_total, remaining_bits })
     }
 
     /// Choose the frame QP (fractional) for frame `index` (display order) of `t` with lookahead complexity `cplx`.
@@ -217,7 +252,7 @@ impl RateControl {
                 let inflight: f64 = self.inflight.iter().sum();
                 let remaining_plan = remaining_bits[i];
                 let remaining_budget = (target_total - self.total_bits - m * inflight).max(0.05 * remaining_plan.max(1.0));
-                let f = (m * remaining_plan / remaining_budget).clamp(0.25, 4.0);
+                let f = if remaining_budget > 0.0 { (m * remaining_plan / remaining_budget).clamp(0.25, 4.0) } else { 1.0 };
                 let q = plan[i] * f;
                 self.inflight.push_back(planned_bits[i] * plan[i] / q);
                 qscale2qp(q)
@@ -284,6 +319,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn second_pass_rejects_empty_or_invalid_statistics_before_coding() {
+        use crate::{Encoder, EncoderConfig, Error, Pass, YuvFrame};
+
+        let frame = FrameStat { slice_type: SliceType::I, qscale: 1.0, bits: 100, cplx: 2.0 };
+        for rate in [crate::RateControl::Cbr { kbps: 100 }, crate::RateControl::Vbr { target_kbps: 100, max_kbps: 200 }] {
+            for stats in [
+                PassStats { frames: vec![], fps: 24.0 },
+                PassStats { frames: vec![frame], fps: 0.0 },
+                PassStats { frames: vec![frame], fps: f64::NAN },
+                PassStats { frames: vec![frame], fps: f64::INFINITY },
+                PassStats { frames: vec![FrameStat { qscale: f64::MAX, ..frame }], fps: 24.0 },
+                PassStats { frames: vec![FrameStat { qscale: -1.0, ..frame }], fps: 24.0 },
+                PassStats { frames: vec![FrameStat { cplx: f64::NAN, ..frame }], fps: 24.0 },
+            ] {
+                let mut cfg = EncoderConfig::new(16, 16, 24, 1);
+                cfg.rate = rate;
+                cfg.pass = Pass::Second(stats);
+                let result = Encoder::new(cfg).and_then(|mut enc| {
+                    // An empty plan used to panic while choosing the very first QP.
+                    enc.try_encode(&YuvFrame { y: &[16; 256], u: &[128; 64], v: &[128; 64], y_stride: 16, uv_stride: 8 }, 0)
+                });
+                assert!(matches!(result, Err(Error::InvalidConfig(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn two_pass_matches_full_bisection_exactly() {
+        let frames: Vec<_> = (0..256)
+            .map(|i| FrameStat {
+                slice_type: [SliceType::I, SliceType::P, SliceType::B][i % 3],
+                qscale: qp2qscale((i % 52) as f64),
+                bits: if i == 0 { 0 } else { (i * 13_991 % 100_000) as u64 },
+                cplx: i as f64,
+            })
+            .collect();
+        let single = FrameStat { slice_type: SliceType::B, qscale: 1.0, bits: u64::MAX, cplx: 1.0 };
+        for frames in [frames, vec![single], vec![FrameStat { bits: 0, ..single }]] {
+            let stats = PassStats { frames, fps: 30_000.0 / 1001.0 };
+            for kbps in [1, 200, 1_000, 10_000, u32::MAX] {
+                // Reference the original calculation, including both QP clamps and the order of summation.
+                let target = kbps as f64 * 1000.0 * stats.frames.len() as f64 / stats.fps;
+                let q = |rf: f64, f: &FrameStat| {
+                    let c = (f.bits as f64 * f.qscale).max(1.0);
+                    (rf * c.powf(1.0 - QCOMP) * type_factor(f.slice_type)).clamp(qp2qscale(0.0), qp2qscale(51.0))
+                };
+                let (mut lo, mut hi) = (-30.0f64, 30.0f64);
+                for _ in 0..100 {
+                    let mid = 0.5 * (lo + hi);
+                    let bits: f64 = stats.frames.iter().map(|f| f.bits as f64 * f.qscale / q(mid.exp(), f)).sum();
+                    if bits > target {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let rf = (0.5 * (lo + hi)).exp();
+                let RcKind::TwoPass { plan, planned_bits, planned_total, remaining_bits, .. } = RateControl::plan_two_pass(&stats, kbps).unwrap() else {
+                    panic!("expected second-pass plan");
+                };
+                assert_eq!(plan, stats.frames.iter().map(|f| q(rf, f)).collect::<Vec<_>>());
+                assert_eq!(planned_bits, stats.frames.iter().map(|f| f.bits as f64 * f.qscale / q(rf, f)).collect::<Vec<_>>());
+                assert_eq!(planned_total, planned_bits.iter().sum::<f64>());
+                assert_eq!(remaining_bits.len(), planned_bits.len() + 1);
+                assert_eq!(remaining_bits[planned_bits.len()], 0.0);
+                for i in 0..planned_bits.len() {
+                    assert_eq!(remaining_bits[i], remaining_bits[i + 1] + planned_bits[i]);
+                }
+                let mut rc = RateControl::new(RateControl::plan_two_pass(&stats, kbps).unwrap(), stats.fps, None, None);
+                assert!(rc.frame_qp(SliceType::I, 2.0, 0).is_finite());
+            }
+        }
+    }
+
+    #[test]
     fn two_pass_plan_caches_total_and_inclusive_suffixes() {
         let stats = PassStats {
             fps: 24.0,
@@ -294,7 +404,7 @@ mod tests {
             ],
         };
 
-        let RcKind::TwoPass { planned_bits, planned_total, remaining_bits, .. } = RateControl::plan_two_pass(&stats, 1_000) else {
+        let Ok(RcKind::TwoPass { planned_bits, planned_total, remaining_bits, .. }) = RateControl::plan_two_pass(&stats, 1_000) else {
             panic!("two-pass planning must return a two-pass rate-control plan");
         };
 
