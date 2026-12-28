@@ -124,7 +124,7 @@ mod monitor;
 pub(crate) use monitor::draw_feedback;
 mod dialogue;
 mod options;
-pub(crate) use options::batch_settings;
+pub(crate) use options::{batch_settings, shared_interpreter_keys_ui};
 mod review;
 /// Resolve a phrase without microphone, cloud access or changes to the timeline.
 pub fn preview_command(phrase: &str) -> Option<serde_json::Value> {
@@ -1041,6 +1041,13 @@ mod soundpad_voice_tests {
         assert_eq!(app.shorts.options.versions, 3);
         assert_eq!(app.shorts.options.position, "top");
         assert_eq!(app.shorts.options.animation, "fade");
+        assert_eq!(app.shorts.scope, "sequence");
+        execute(&mut app, &ctx, &parse("три компоновки шортсов").unwrap()).unwrap();
+        assert_eq!(app.shorts.options.layouts, ["cameraTop", "cameraBottom", "pip"]);
+        execute(&mut app, &ctx, &parse("вебка снизу").unwrap()).unwrap();
+        assert!(app.shorts.options.layouts.is_empty());
+        assert_eq!(app.shorts.options.layout, "cameraBottom");
+        assert_eq!(parse("шортсы из выделения").unwrap().params["scope"], "selection");
         assert!(execute(&mut app, &ctx, &parse("создай шортсы").unwrap()).is_err());
         assert_eq!(before, app.session.project.to_json());
     }

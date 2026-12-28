@@ -106,8 +106,6 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
                     app.auto.add_response(&format!("jarvis.interpreter.{id}"), &r, label);
                     if r.changed() {
                         values["jarvis"]["interpreter"] = json!(id);
-                        app.jarvis.gemini_key.clear();
-                        app.jarvis.grok_key.clear();
                     }
                 }
             });
@@ -115,27 +113,8 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         });
         ui.small(tl!("Only unrecognized requests addressed to the assistant are sent as text. Confirm each suggestion before editing. API fees may apply."));
         if matches!(interpreter.as_str(), "gemini" | "grok") {
-            let configured = app.jarvis.host.as_ref().is_some_and(|h| h.has_interpreter_key(&interpreter));
-            let (label, key) = if interpreter == "gemini" { ("Google Gemini", &mut app.jarvis.gemini_key) } else { ("xAI · Grok", &mut app.jarvis.grok_key) };
-            ui.label(format!("{label} · {}", if configured { tl!("API key configured") } else { tl!("API key not configured") }));
-            let r = ui.add_enabled(
-                !app.jarvis.active,
-                egui::TextEdit::singleline(key)
-                    .id_salt(("interpreter-key", &interpreter))
-                    .char_limit(512)
-                    .password(true)
-                    .hint_text(format!("{label} · API"))
-                    .desired_width(420.),
-            );
-            app.auto.add(&format!("settings.jarvis.{interpreter}Key"), r.rect, label);
-            if app.jarvis.active {
-                ui.small(tl!("Turn Jarvis off before changing the API key"));
-            }
-            ui.small(tl!("Click OK to save the key. Cancel discards changes."));
+            interpreter_key(app, ui, &interpreter);
         }
-    } else {
-        app.jarvis.gemini_key.clear();
-        app.jarvis.grok_key.clear();
     }
     if (interpret && interpreter == "openai") || matches!(provider.as_str(), "live" | "gpt" | "whisper") {
         openai_field(app, ui, "jarvis.openaiKey");
@@ -239,5 +218,31 @@ pub(crate) fn batch_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: 
     }
     if matches!(provider, "auto" | "eleven") {
         shared_key_ui(app, ui);
+    }
+}
+
+fn interpreter_key(app: &mut FilmcraftApp, ui: &mut egui::Ui, interpreter: &str) {
+    let configured = app.jarvis.host.as_ref().is_some_and(|h| h.has_interpreter_key(interpreter));
+    let (label, key) = if interpreter == "gemini" { ("Google Gemini", &mut app.jarvis.gemini_key) } else { ("xAI · Grok", &mut app.jarvis.grok_key) };
+    ui.label(format!("{label} · {}", if configured { tl!("API key configured") } else { tl!("API key not configured") }));
+    let r = ui.add_enabled(
+        !app.jarvis.active,
+        egui::TextEdit::singleline(key)
+            .id_salt(("interpreter-key", interpreter))
+            .char_limit(512)
+            .password(true)
+            .hint_text(format!("{label} · API"))
+            .desired_width(420.),
+    );
+    app.auto.add(&format!("settings.jarvis.{interpreter}Key"), r.rect, label);
+    if app.jarvis.active {
+        ui.small(tl!("Turn Jarvis off before changing the API key"));
+    }
+    ui.small(tl!("Click OK to save the key. Cancel discards changes."));
+}
+
+pub(crate) fn shared_interpreter_keys_ui(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    for provider in ["gemini", "grok"] {
+        interpreter_key(app, ui, provider);
     }
 }

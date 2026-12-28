@@ -157,6 +157,8 @@ impl Default for TrimPrefs {
 pub struct Preferences {
     /// File layout version ([`crate::settings::PREFS_VERSION`]); older files are migrated on load.
     pub version: u32,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shorts_templates: std::collections::BTreeMap<String, crate::shorts::Options>,
     pub easing_presets: Vec<filmcraft_project::easing::EasingPreset>,
     pub general: settings::GeneralPrefs,
     pub jarvis: settings::JarvisPrefs,
@@ -194,6 +196,7 @@ impl Default for Preferences {
         Self {
             version: settings::PREFS_VERSION,
             easing_presets: Vec::new(),
+            shorts_templates: Default::default(),
             general: Default::default(),
             jarvis: Default::default(),
             inserts: Default::default(),
@@ -424,7 +427,22 @@ impl Preferences {
     pub fn from_value(mut v: Value) -> Self {
         settings::migrate(&mut v);
         settings::sanitize(&mut v, &Self::default().to_value());
+        // A single damaged style must not reset unrelated application settings.
+        let styles = v.as_object_mut().and_then(|o| o.remove("shortsTemplates"));
         let mut p: Preferences = serde_json::from_value(v).unwrap_or_default();
+        if let Some(Value::Object(styles)) = styles {
+            for (name, style) in styles.into_iter().take(32) {
+                if !name.trim().is_empty()
+                    && name.len() <= 256
+                    && name.chars().count() <= 64
+                    && !name.chars().any(char::is_control)
+                    && let Ok(options) = serde_json::from_value::<crate::shorts::Options>(style)
+                    && options.validate().is_ok()
+                {
+                    p.shorts_templates.insert(name, options);
+                }
+            }
+        }
         p.clamp();
         p
     }

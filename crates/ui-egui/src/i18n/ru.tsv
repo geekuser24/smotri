@@ -4166,3 +4166,17 @@
 	Whip pan	Резкая панорама
 	ms	мс
 	BeatEdit	Монтаж под музыку
+	Analyzing audio	Анализ звука
+	Analyzing picture and scene changes	Анализ движения и смены планов
+	Adjust short story	Изменить склейки сюжета
+	Vertical video templates	Шаблоны вертикальных видео
+	Save vertical video template	Сохранить шаблон вертикального видео
+	Delete vertical video template	Удалить шаблон вертикального видео
+	Install Whisper in Settings, use SRT or select visual analysis	Установите Whisper в настройках, выберите SRT или анализ без распознавания речи
+	No visible video in this range	В этом интервале нет видимых видеоклипов
+	Select between one second and two hours on the timeline	Выберите интервал от секунды до двух часов
+	No subtitles in this timeline range. Use sequence timecodes.	В выбранном интервале нет субтитров. Проверьте таймкоды секвенции.
+	No complete segment fits. Increase the duration or check the source.	Не удалось найти целый фрагмент. Увеличьте длительность или проверьте исходник.
+	Restore offline media before analysis	Перед анализом восстановите связь с исходниками
+	Source changed. Analyze again.	Исходная секвенция изменилась. Повторите анализ.
+	Adjust short webcam	Задать рамку камеры для отрезка

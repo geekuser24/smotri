@@ -148,7 +148,11 @@ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest)
                 let mut value = serde_json::to_value(&app.shorts).unwrap_or_default();
                 merge(&mut value, patch);
                 match serde_json::from_value(value) {
-                    Ok(state) => app.shorts = state,
+                    Ok(state) => {
+                        if let Err(e) = app.shorts.update_controls(state) {
+                            return err(e);
+                        }
+                    }
                     Err(e) => return err(format!("bad shorts state: {e}")),
                 }
             }

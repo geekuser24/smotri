@@ -8,7 +8,7 @@
 
 use filmcraft_color::srgb_to_linear;
 use filmcraft_project::{Caption, CaptionAlign, CaptionAnchor, CaptionStyle, CaptionTrack, Sequence};
-use filmcraft_time::Tick;
+use filmcraft_time::{Tick, TimeRange};
 
 use filmcraft_text::{ParagraphStyle, TextStyle, layout, render};
 
@@ -110,18 +110,80 @@ fn vtt_overrides(settings: &str) -> (Option<f32>, Option<CaptionAlign>) {
     (line, align)
 }
 
-/// Lay out and rasterise one caption for a `w`×`h` frame.
-pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> Option<Overlay> {
-    if w == 0 || h == 0 {
+/// One editable cue, with up to four word ranges in ticks relative to its start.
+/// The metadata lives alongside WebVTT settings, leaving plain text and SRT clean.
+pub fn word_settings([r, g, b]: [u8; 3], ranges: &[TimeRange]) -> String {
+    let mut value = format!("smotri-words:{r:02x}{g:02x}{b:02x}");
+    for range in ranges.iter().take(4) {
+        value.push_str(&format!(",{}-{}", range.start.0, range.end().0));
+    }
+    value
+}
+
+struct Highlight {
+    active: Option<usize>,
+    color: [f32; 4],
+}
+
+fn highlight(settings: &str, elapsed: Tick) -> Option<Highlight> {
+    let token = settings.split_whitespace().find_map(|s| s.strip_prefix("smotri-words:"))?;
+    if token.len() > 192 {
         return None;
     }
+    let mut fields = token.split(',');
+    let rgb = fields.next()?;
+    if rgb.len() != 6 || !rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(rgb, 16).ok()?.to_be_bytes();
+    let mut active = None;
+    let mut prev = 0;
+    for (i, pair) in fields.enumerate() {
+        let (a, b) = pair.split_once('-')?;
+        let (a, b) = (a.parse::<i64>().ok()?, b.parse::<i64>().ok()?);
+        if i >= 4 || a < prev || b <= a {
+            return None;
+        }
+        if (a..b).contains(&elapsed.0) {
+            active = Some(i);
+        }
+        prev = b;
+    }
+    (prev > 0).then(|| Highlight { active, color: lin([r, g, b, 255]) })
+}
+
+/// Lay out and rasterise one caption for a `w`×`h` frame.
+pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> Option<Overlay> {
+    render_at(c, style, w, h, Tick::ZERO)
+}
+
+fn render_at(c: &Caption, style: &CaptionStyle, w: usize, h: usize, elapsed: Tick) -> Option<Overlay> {
+    if w == 0 || h == 0 || w > filmcraft_project::MAX_FRAME_SIDE as usize || h > filmcraft_project::MAX_FRAME_SIDE as usize {
+        return None;
+    }
+    let emphasis = highlight(&c.settings, elapsed);
     let scale = h as f32 / 1080.0;
-    let px = (style.size.clamp(4.0, MAX_CAPTION_SIZE_1080) * scale).clamp(4.0, h as f32);
+    let mut px = (style.size.clamp(4.0, MAX_CAPTION_SIZE_1080) * scale).clamp(4.0, h.max(4) as f32);
     let max_w = w as f32 * 0.9;
-    let ts = caption_style(&style.font, px);
+    let mut ts = caption_style(&style.font, px);
+    let plain = c.plain_lines();
+    if emphasis.is_some() {
+        if c.settings.split_whitespace().any(|s| s == "smotri-weight:bold") {
+            ts.style = "Bold".into();
+        }
+        if c.settings.split_whitespace().any(|s| s == "smotri-caps:all") {
+            ts.caps = filmcraft_text::Caps::All;
+        }
+        // A single long word must fit a portrait frame even when its neighbours wrap.
+        let widest = plain.iter().flat_map(|l| l.split_whitespace()).take(4).map(|s| filmcraft_text::measure(s, &ts)).fold(0.0, f32::max);
+        if widest > max_w {
+            px = (px * max_w / widest).max(4.0);
+            ts.size = px;
+        }
+    }
     let mut lines: Vec<String> = Vec::new();
     // (speaker names are metadata; like Premiere, they are not burned in)
-    for l in c.plain_lines() {
+    for l in plain {
         lines.extend(wrap(l.trim(), &ts, max_w));
     }
     lines.retain(|l| !l.is_empty());
@@ -174,6 +236,8 @@ pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> 
     }
     let mut cover = vec![0.0f32; ow * oh];
     let mut bg = vec![0.0f32; ow * oh];
+    let mut accent = None;
+    let mut word = 0usize;
     for (i, line) in lines.iter().enumerate() {
         let lt = top + lh * i as f32;
         if style.background && style.background_color[3] > 0 {
@@ -191,10 +255,44 @@ pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> 
         let baseline = lt + (lh - (asc + desc)) / 2.0 + asc;
         let l = layout(line, &ts, &ParagraphStyle::default());
         let mut m = filmcraft_text::Mask { w: ow, h: oh, a: std::mem::take(&mut cover) };
-        render::draw(&l, &render::at(xs[i], baseline.round()), &mut m, (ox, oy));
+        let transform = render::at(xs[i], baseline.round());
+        render::draw(&l, &transform, &mut m, (ox, oy));
         cover = m.a;
+        // Use the glyph clusters of the final shaped line. Redrawing a substring
+        // independently would change kerning, RTL placement and wrapped lines.
+        if let Some(active) = emphasis.as_ref().and_then(|e| e.active)
+            && accent.is_none()
+        {
+            let mut start = 0usize;
+            for token in line.split_inclusive(char::is_whitespace) {
+                let end = start.saturating_add(token.len());
+                if !token.trim().is_empty() {
+                    if word == active {
+                        let glyphs = l.glyphs.iter().filter(|g| (start..end).contains(&g.cluster)).copied().collect();
+                        let selected = filmcraft_text::Layout { glyphs, ..Default::default() };
+                        let mut mask = filmcraft_text::Mask::new(ow, oh);
+                        render::draw(&selected, &transform, &mut mask, (ox, oy));
+                        accent = Some(mask.a);
+                        break;
+                    }
+                    word = word.saturating_add(1);
+                }
+                start = end;
+            }
+        }
     }
-    let stroke = if outline > 0.0 { dilate(&cover, ow, oh, outline) } else { Vec::new() };
+    // Thick outlines on portrait captions use a distance transform. Keep the
+    // existing filter on ordinary imported captions to preserve their appearance.
+    let stroke = if outline > 0.0 && emphasis.is_some() {
+        let m = filmcraft_text::Mask { w: ow, h: oh, a: cover };
+        let stroke = filmcraft_text::mask::stroke(&m, outline, filmcraft_text::StrokeKind::Outer);
+        cover = m.a;
+        stroke.a
+    } else if outline > 0.0 {
+        dilate(&cover, ow, oh, outline)
+    } else {
+        Vec::new()
+    };
     let (tc, bc, oc) = (lin(style.color), lin(style.background_color), lin(style.outline_color));
     let mut out = vec![0.0f32; ow * oh * 4];
     for j in 0..ow * oh {
@@ -210,7 +308,11 @@ pub fn render_caption(c: &Caption, style: &CaptionStyle, w: usize, h: usize) -> 
         if !stroke.is_empty() {
             over(&mut p, oc, stroke[j]);
         }
-        over(&mut p, tc, cover[j]);
+        let color = match (&emphasis, &accent) {
+            (Some(e), Some(a)) if a.get(j).is_some_and(|v| *v > 0.0) => e.color,
+            _ => tc,
+        };
+        over(&mut p, color, cover[j]);
         out[j * 4..j * 4 + 4].copy_from_slice(&p);
     }
     Some(Overlay { x: ox, y: oy, w: ow, h: oh, px: out })
@@ -255,7 +357,7 @@ pub fn track_overlay(track: &CaptionTrack, t: Tick, w: usize, h: usize) -> Optio
     if c.settings.split_whitespace().any(|s| s == "smotri-animation:pop") {
         style.size *= 0.82 + 0.18 * (1.0 - (1.0 - progress).powi(3));
     }
-    let mut image = render_caption(c, &style, w, h)?;
+    let mut image = render_at(c, &style, w, h, t - c.start)?;
     if c.settings.split_whitespace().any(|s| s == "smotri-animation:fade") {
         for value in &mut image.px {
             *value *= progress;
@@ -276,6 +378,28 @@ mod tests {
 
     fn cap(text: &str) -> Caption {
         Caption { id: ClipId(1), start: Tick(0), duration: Tick(100), text: text.into(), speaker: None, cue_id: None, settings: String::new() }
+    }
+
+    #[test]
+    fn grouped_words_move_highlight_over_wrapped_cyrillic_without_moving_glyphs() {
+        let mut track = CaptionTrack::new(TrackId(1), "Words".into(), CaptionFormat::Subtitle);
+        track.style.background = false;
+        track.style.outline = 2.;
+        let mut c = cap("Привет\nмонтаж");
+        c.settings = word_settings([255, 0, 0], &[TimeRange::from_bounds(Tick(0), Tick(40)), TimeRange::from_bounds(Tick(50), Tick(100))]);
+        track.captions.push(c);
+        let first = track_overlay(&track, Tick(10), 320, 568).unwrap();
+        let pause = track_overlay(&track, Tick(40), 320, 568).unwrap();
+        let second = track_overlay(&track, Tick(50), 320, 568).unwrap();
+        let red = |o: &Overlay| o.px.as_chunks::<4>().0.iter().position(|p| p[0] > 0.8 && p[1] < 0.1);
+        assert!(red(&pause).is_none());
+        assert!(red(&first).unwrap() / first.w < first.h / 2);
+        assert!(red(&second).unwrap() / second.w >= second.h / 2);
+        assert!(first.px.as_chunks::<4>().0.iter().zip(second.px.as_chunks::<4>().0.iter()).all(|(a, b)| a[3] == b[3]));
+        track.captions[0].settings = "smotri-words:ff00ff,0-50,10-40".into();
+        assert!(red(&track_overlay(&track, Tick(20), 320, 568).unwrap()).is_none());
+        // Very small monitor thumbnails used to pass crossed bounds to clamp.
+        let _ = track_overlay(&track, Tick(0), 2, 2);
     }
 
     #[test]

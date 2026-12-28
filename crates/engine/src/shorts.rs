@@ -12,6 +12,37 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+mod analysis;
+mod assembly;
+mod editorial;
+mod templates;
+use analysis::analyze;
+use assembly::create;
+pub use assembly::{Options, preview_captions};
+pub use editorial::transcript_cues;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Part {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_rect: Option<[u32; 4]>,
+}
+
+fn valid_camera([x, y, w, h]: [u32; 4]) -> bool {
+    w > 0 && h > 0 && x.saturating_add(w) <= 100 && y.saturating_add(h) <= 100
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cue {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub motion: u8,
+    pub volume: u8,
+}
+
 fn err(s: impl Into<String>) -> EngineError {
     EngineError::Other(s.into())
 }
@@ -26,9 +57,33 @@ pub struct Proposal {
     pub title: String,
     pub score: u8,
     pub reason: String,
+    #[serde(default)]
+    pub parts: Vec<Part>,
 }
 pub trait Analyst: Send + Sync {
     fn configured(&self) -> bool;
+    fn available(&self, provider: &str) -> bool {
+        provider == "openai" && self.configured()
+    }
+    fn plan(
+        &self,
+        provider: &str,
+        _model: &str,
+        input: &[Cue],
+        max_seconds: u32,
+        _limit: u32,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<Proposal>, String> {
+        if provider != "openai" {
+            return Err("Unsupported analyst".into());
+        }
+        let words = input
+            .iter()
+            .filter(|c| !c.text.is_empty())
+            .map(|c| filmcraft_project::transcript::Word::new(&c.text, Tick::from_units(c.start_ms, 1000), Tick::from_units(c.end_ms, 1000)))
+            .collect();
+        self.analyze(&Transcript { words, ..Default::default() }, max_seconds, cancel)
+    }
     fn save_key(&self, key: &str) -> std::result::Result<(), String>;
     fn analyze(&self, tr: &Transcript, max_seconds: u32, cancel: &AtomicBool) -> std::result::Result<Vec<Proposal>, String>;
 }
@@ -37,7 +92,20 @@ pub struct Analysis {
     pub transcript: Transcript,
     pub proposals: Vec<Proposal>,
 }
+#[derive(Clone, Debug, Default)]
+struct Request {
+    region: Part,
+    scope: String,
+    speech: String,
+    analyst: String,
+    model: String,
+    limit: u32,
+    srt: String,
+}
 pub struct Review {
+    request: Request,
+    origin: Arc<Mutex<String>>,
+    cues: Arc<Mutex<Option<Vec<Cue>>>>,
     pub max_seconds: u32,
     pub recognition: (String, String, Option<String>),
     pub job: u64,
@@ -68,7 +136,7 @@ fn context_matches(left: &Arc<Project>, right: &Arc<Project>, source: ItemId) ->
         let (Some(a), Some(b)) = (left.item(id), right.item(id)) else {
             return false;
         };
-        if a.kind != b.kind || left.source_graphics.get(&id) != right.source_graphics.get(&id) {
+        if left.transcripts.get(&id) != right.transcripts.get(&id) || a.kind != b.kind || left.source_graphics.get(&id) != right.source_graphics.get(&id) {
             return false;
         }
         match &a.kind {
@@ -96,19 +164,36 @@ pub fn inspect(s: &mut Session, _: &Value) -> Result<Value> {
     let j = s.jobs.iter().find(|j| j.id == r.job).ok_or_else(|| err("Shorts job missing"))?;
     let a = lock(&r.result);
     let failure = lock(&j.result).as_ref().and_then(|r| r.as_ref().err()).cloned();
-    Ok(
-        json!({"job":r.job,"duration":r.max_seconds,"source":r.source,"finished":j.progress.finished.load(Ordering::Acquire),"progress":j.progress.done.load(Ordering::Relaxed),"status":lock(&j.progress.status).clone(),"error":failure,"valid":Arc::ptr_eq(&s.project,&r.snapshot),"proposals":a.as_ref().map(|a|&a.proposals)}),
-    )
+    Ok(json!({"job":r.job,"scope":r.request.scope,"analyst":r.request.analyst,"speech":r.request.speech,"model":r.request.model,
+            "limit":r.request.limit,"startMs":r.request.region.start_ms,"endMs":r.request.region.end_ms,"transcriptSource":lock(&r.origin).clone(),"duration":r.max_seconds,"source":r.source,"finished":j.progress.finished.load(Ordering::Acquire),"progress":j.progress.done.load(Ordering::Relaxed),"status":lock(&j.progress.status).clone(),"error":failure,"valid":Arc::ptr_eq(&s.project,&r.snapshot),"proposals":a.as_ref().map(|a|&a.proposals)}))
 }
 pub fn validate(proposals: &[Proposal], duration_ms: i64, max_seconds: u32) -> Result<()> {
     if proposals.is_empty() || proposals.len() > 20 {
         return Err(err("Model must return 1–20 fragments"));
     }
     for p in proposals {
+        if p.parts.len() > 6
+            || (!p.parts.is_empty()
+                && (p.parts.iter().map(|r| r.start_ms).min() != Some(p.start_ms) || p.parts.iter().map(|r| r.end_ms).max() != Some(p.end_ms)))
+        {
+            return Err(err("Invalid story parts"));
+        }
+        let mut length = 0i64;
+        for (i, part) in p.parts.iter().enumerate() {
+            if part.camera_rect.is_some_and(|r| !valid_camera(r))
+                || part.start_ms < 0
+                || part.end_ms <= part.start_ms
+                || part.end_ms > duration_ms
+                || p.parts.iter().take(i).any(|a| a.start_ms < part.end_ms && a.end_ms > part.start_ms)
+            {
+                return Err(err("Story parts must be within the source and must not overlap"));
+            }
+            length = length.saturating_add(part.end_ms - part.start_ms);
+        }
         if p.start_ms < 0
             || p.end_ms <= p.start_ms
             || p.end_ms > duration_ms
-            || p.end_ms.saturating_sub(p.start_ms) > i64::from(max_seconds) * 1000
+            || (if p.parts.is_empty() { p.end_ms.saturating_sub(p.start_ms) } else { length }) > i64::from(max_seconds) * 1000
             || p.score > 100
             || p.title.trim().is_empty()
             || p.title.len() > 256
@@ -171,412 +256,6 @@ fn align_proposals(proposals: &mut Vec<Proposal>, tr: &Transcript, max_seconds: 
     Ok(())
 }
 
-fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.shorts.as_ref().is_some_and(|r| s.jobs.iter().any(|j| j.id == r.job && !j.progress.finished.load(Ordering::Acquire))) {
-        return Err(err("Analysis is already running"));
-    }
-    let source = p.get("sequence").and_then(Value::as_u64).map(ItemId).or(s.state.active_sequence).ok_or(EngineError::NoSequence)?;
-    if p.get("sequence").is_some_and(|v| !v.is_null() && !v.is_u64()) {
-        return Err(err("Invalid sequence"));
-    }
-    let mut seq = s.project.sequence(source).ok_or(EngineError::NoSequence)?.clone();
-    let max = match p.get("duration") {
-        None => 60,
-        Some(v) => v.as_u64().ok_or_else(|| err("Invalid duration"))?,
-    };
-    if ![30, 60, 90].contains(&max) {
-        return Err(err("Duration must be 30, 60 or 90 seconds"));
-    }
-    let frames = seq.duration().to_units_floor(16000);
-    if !(16000..=16000 * 7200).contains(&frames) {
-        return Err(err("Select a sequence between one second and two hours"));
-    }
-    if seq.video_tracks.iter().all(|t| t.items.is_empty()) {
-        return Err(err("Sequence has no video"));
-    }
-    if seq.audio_tracks.iter().all(|t| t.items.is_empty()) {
-        return Err(err("Sequence has no audio"));
-    }
-    let transcriber = s.batch_transcriber().ok_or_else(|| err("Select a speech model in Settings → Media Analysis & Transcription"))?;
-    let ma = &s.prefs.media_analysis;
-    let options = filmcraft_speech::Options { language: (!ma.language_auto_detect).then(|| ma.default_language.clone()), diarize: false, ..Default::default() };
-    let provider_id = if s.speech_host.is_some() && s.transcriber.is_none() { transcriber.id() } else { ma.provider.clone() };
-    let recognition = (provider_id, ma.whisper_model.clone(), options.language.clone());
-    let analyst = s.shorts_analyst.clone().filter(|a| a.configured()).ok_or_else(|| err("Configure OpenAI in Settings > Vertical Videos"))?;
-    let cached = s
-        .shorts
-        .as_ref()
-        .filter(|r| r.source == source && r.recognition == recognition && context_matches(&r.snapshot, &s.project, source))
-        .and_then(|r| lock(&r.transcript).clone().or_else(|| lock(&r.result).as_ref().map(|a| a.transcript.clone())));
-    seq.settings.sample_rate = 16000;
-    let snapshot = s.project.clone();
-    let worker_snapshot = snapshot.clone();
-    let provider = s.media.full_res_provider(snapshot.clone(), s.services.clone()).recording();
-    let job = crate::Job {
-        id: s.jobs.iter().map(|j| j.id).max().unwrap_or(0).saturating_add(1),
-        label: "Vertical Videos: analysis".into(),
-        progress: Default::default(),
-        result: Default::default(),
-    };
-    let prog = job.progress.clone();
-    let result = job.result.clone();
-    let output = Arc::new(Mutex::new(None));
-    let out = output.clone();
-    let transcript = Arc::new(Mutex::new(cached.clone()));
-    let transcript_out = transcript.clone();
-    let run = move || {
-        let work = || -> Result<Analysis> {
-            prog.total.store(100, Ordering::Relaxed);
-            let tr = if let Some(tr) = cached {
-                tr
-            } else {
-                let mut audio = Vec::with_capacity(frames as usize);
-                while audio.len() < frames as usize {
-                    if prog.cancel.load(Ordering::Acquire) {
-                        return Err(err("Cancelled"));
-                    }
-                    let n = (frames as usize - audio.len()).min(16000);
-                    let buf = filmcraft_render::mixer::mix_graph(&worker_snapshot, &seq, audio.len() as i64, n, &provider, None);
-                    if buf.frames() != n {
-                        return Err(err("Incomplete audio render"));
-                    }
-                    audio.extend(filmcraft_speech::downmix(&buf.channels));
-                    prog.done.store((audio.len() * 30 / frames as usize) as u64, Ordering::Relaxed);
-                    *lock(&prog.status) = "Rendering sequence audio".into();
-                }
-                if !provider.offline_used().is_empty() || audio.iter().any(|v| !v.is_finite()) {
-                    return Err(err("Restore offline media before analysis"));
-                }
-                transcriber
-                    .transcribe(&audio, &options, &mut |f, status| {
-                        prog.done.store(30 + (f.clamp(0., 1.) * 40.) as u64, Ordering::Relaxed);
-                        *lock(&prog.status) = status.into();
-                        !prog.cancel.load(Ordering::Acquire)
-                    })
-                    .map_err(|e| err(e.to_string()))?
-            };
-            if tr.words.is_empty() {
-                return Err(err("No speech found"));
-            }
-            *lock(&transcript_out) = Some(tr.clone());
-            *lock(&prog.status) = "OpenAI: evaluating fragments".into();
-            let mut proposals = analyst.analyze(&tr, max as u32, &prog.cancel).map_err(err)?;
-            align_proposals(&mut proposals, &tr, max as u32, seq.duration().to_units_floor(1000))?;
-            if prog.cancel.load(Ordering::Acquire) {
-                return Err(err("Cancelled"));
-            }
-            proposals.sort_by_key(|p| std::cmp::Reverse(p.score));
-            validate(&proposals, seq.duration().to_units_floor(1000), max as u32)?;
-            Ok(Analysis { transcript: tr, proposals })
-        };
-        match work() {
-            Ok(a) => {
-                *lock(&out) = Some(a);
-                *lock(&result) =
-                    Some(Ok(filmcraft_export::Report { path: String::new(), frames: 0, seconds: 0., bytes: 0, render_fps: 0., extra_files: vec![] }));
-                prog.done.store(100, Ordering::Relaxed);
-            }
-            Err(e) => {
-                *lock(&result) = Some(Err(e.to_string()));
-            }
-        }
-        prog.finished.store(true, Ordering::Release);
-    };
-    let run = crate::export_tools::guard_job(job.progress.clone(), job.result.clone(), run);
-    std::thread::Builder::new().name("Shorts analysis".into()).spawn(run).map_err(|e| err(e.to_string()))?;
-    let id = job.id;
-    s.jobs.push(job);
-    s.shorts = Some(Review { recognition, max_seconds: max as u32, job: id, source, snapshot, result: output, transcript });
-    Ok(json!({"job":id}))
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Options {
-    pub format: String,
-    pub layout: String,
-    pub captions: bool,
-    pub caption_preset: String,
-    pub font: String,
-    pub position: String,
-    pub animation: String,
-    pub versions: u32,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            format: "9:16".into(),
-            layout: "auto".into(),
-            captions: true,
-            caption_preset: "bold".into(),
-            font: "Inter".into(),
-            position: "bottom".into(),
-            animation: "none".into(),
-            versions: 1,
-        }
-    }
-}
-fn fx(id: &str) -> Result<filmcraft_project::EffectInstance> {
-    find_effect(id).map(|d| d.instance()).ok_or_else(|| err(format!("Effect unavailable: {id}")))
-}
-fn set(e: &mut filmcraft_project::EffectInstance, k: &str, v: ParamValue) {
-    if let Some(p) = e.params.get_mut(k) {
-        p.value = v;
-        p.keyframes.clear();
-    }
-}
-fn motion(c: &mut filmcraft_project::TrackItem, scale: f64, x: f64, y: f64) {
-    if let Some(m) = c.effects.iter_mut().find(|e| e.effect == "motion") {
-        set(m, "scale", ParamValue::Float(scale));
-        set(m, "position", ParamValue::Vec2(filmcraft_geom::Vec2::new(x, y)));
-    }
-}
-fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let review = s.shorts.as_ref().ok_or_else(|| err("Analyze first"))?;
-    if !context_matches(&s.project, &review.snapshot, review.source) {
-        return Err(err("Project changed; analyze again"));
-    }
-    let analysis = lock(&review.result).clone().ok_or_else(|| err("Analysis is not finished"))?;
-    let source = review.source;
-    let max_seconds = review.max_seconds;
-    validate(&analysis.proposals, s.project.sequence(source).ok_or(EngineError::NoSequence)?.duration().to_units_floor(1000), max_seconds)?;
-    let indices = p.get("selected").and_then(Value::as_array).ok_or_else(|| err("Select fragments"))?;
-    if indices.is_empty() || indices.len() > 20 {
-        return Err(err("Select 1–20 fragments"));
-    }
-    let mut selected = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for v in indices {
-        let i = v.as_u64().filter(|i| *i < 20).ok_or_else(|| err("Invalid selection"))? as usize;
-        if !seen.insert(i) {
-            return Err(err("Duplicate selection"));
-        }
-        selected.push(analysis.proposals.get(i).cloned().ok_or_else(|| err("Invalid selection"))?);
-    }
-    let o: Options = serde_json::from_value(p.get("options").cloned().unwrap_or(json!({}))).map_err(|e| err(e.to_string()))?;
-    if !(1..=5).contains(&o.versions) || selected.len() * o.versions as usize > 40 || o.font.len() > 128 || o.font.trim().is_empty() {
-        return Err(err("Limit: 5 versions per short, 40 sequences per batch"));
-    }
-    let (w, h) = match o.format.as_str() {
-        "9:16" => (1080, 1920),
-        "1:1" => (1080, 1080),
-        "4:5" => (1080, 1350),
-        "16:9" => (1920, 1080),
-        _ => return Err(err("Invalid frame format")),
-    };
-    if !["bold", "minimal", "boxed", "accent"].contains(&o.caption_preset.as_str())
-        || !["auto", "fill", "background", "split"].contains(&o.layout.as_str())
-        || !["top", "center", "bottom"].contains(&o.position.as_str())
-        || !["none", "pop", "fade"].contains(&o.animation.as_str())
-    {
-        return Err(err("Invalid layout or captions"));
-    }
-    let original = s.project.sequence(source).ok_or(EngineError::NoSequence)?;
-    let source_settings = original.settings.clone();
-    let mut natural_cuts = original.edit_points();
-    natural_cuts.extend(analysis.transcript.words.windows(2).filter(|w| w[1].start - w[0].end >= Tick(TICKS_PER_SECOND / 4)).map(|w| w[0].end));
-    let ids = s.edit("Create vertical videos", |pr, _| {
-        let existing = pr.root.children.iter().find_map(|e| match e {
-            filmcraft_project::BinEntry::Bin(b) if b.name == "Shorts" => Some(b.id),
-            _ => None,
-        });
-        let bin = existing.unwrap_or_else(|| pr.add_bin("Shorts", None));
-        let mut ids = Vec::new();
-        for (index, proposal) in selected.iter().enumerate() {
-            for version in 0..o.versions {
-                let rate = source_settings.frame_rate;
-                let fd = rate.frame_duration();
-                let start = rate.snap(Tick(proposal.start_ms * TICKS_PER_SECOND / 1000));
-                let requested_end = Tick(proposal.end_ms * TICKS_PER_SECOND / 1000);
-                let mut end = rate.tick_of(rate.frame_at(requested_end - Tick(1)).saturating_add(1));
-                let limit = start + rate.snap(Tick(i64::from(max_seconds) * TICKS_PER_SECOND));
-                if end > limit {
-                    let last = analysis
-                        .transcript
-                        .words
-                        .iter()
-                        .filter(|word| word.end <= limit && word.end > start)
-                        .map(|word| word.end)
-                        .max()
-                        .ok_or_else(|| err("No complete phrase fits the duration limit"))?;
-                    end = rate.tick_of(rate.frame_at(last - Tick(1)).saturating_add(1)).min(limit);
-                }
-
-                let duration = (end - start).max(fd).min(rate.snap(Tick(i64::from(max_seconds) * TICKS_PER_SECOND)));
-                let end = start + duration;
-                let speed = if version == 0 { 1. } else { 1. + f64::from(version) * 0.01 };
-                let speed_percent = 100 + i64::from(version);
-                let output_duration = rate.snap_nearest(Tick(((i128::from(duration.0) * 100) / i128::from(speed_percent)) as i64)).max(fd);
-                let mut settings = source_settings.clone();
-                settings.width = w;
-                settings.height = h;
-                settings.par = (1, 1);
-                let name = format!("Short {:02} — {}{}", index + 1, proposal.title, if o.versions > 1 { format!(" v{}", version + 1) } else { String::new() });
-                let id = pr.new_sequence(&name, settings, 2, 1, Some(bin));
-                let mut video = vec![Vec::new(), Vec::new()];
-                let segment = if o.layout == "auto" { rate.snap_nearest(Tick(8 * TICKS_PER_SECOND)) } else { output_duration };
-                let mut at = Tick::ZERO;
-                let mut part = 0;
-                while at < output_duration {
-                    let mut len = (output_duration - at).min(segment);
-                    if o.layout == "auto" {
-                        if output_duration - at <= segment + Tick(2 * TICKS_PER_SECOND) {
-                            len = output_duration - at;
-                        } else {
-                            let target = at + segment;
-                            if let Some(cut) = natural_cuts
-                                .iter()
-                                .filter(|c| **c > start && **c < end)
-                                .map(|c| rate.snap_nearest(Tick(((i128::from((*c - start).0) * 100) / i128::from(speed_percent)) as i64)))
-                                .filter(|c| {
-                                    *c > at + Tick(5 * TICKS_PER_SECOND)
-                                        && *c < output_duration - Tick(TICKS_PER_SECOND)
-                                        && (*c - target).0.abs() < 2 * TICKS_PER_SECOND
-                                })
-                                .min_by_key(|c| (*c - target).0.abs())
-                            {
-                                len = cut - at;
-                            }
-                        }
-                    }
-                    let src = start + Tick(((i128::from(at.0) * i128::from(speed_percent)) / 100) as i64);
-                    let range = TimeRange::new(src, Tick(((i128::from(len.0) * i128::from(speed_percent)) / 100) as i64));
-                    let mode = if o.layout == "auto" {
-                        ["fill", "background", "split"].get((part + version as usize) % 3).copied().unwrap_or("fill")
-                    } else {
-                        o.layout.as_str()
-                    };
-                    let layers = if mode == "fill" { 1 } else { 2 };
-                    for layer in 0..layers {
-                        let mut c = pr.make_track_item(source, TrackKind::Video, at, range, rate).ok_or_else(|| err("Cannot create source nest"))?;
-                        c.duration = len;
-                        c.speed = speed;
-                        if let Some(m) = c.effects.iter_mut().find(|e| e.effect == "motion") {
-                            set(m, "nested_captions", ParamValue::Bool(false));
-                        }
-                        let sw = f64::from(source_settings.width.max(1));
-                        let sh = f64::from(source_settings.height.max(1));
-                        let fw = f64::from(w);
-                        let fh = f64::from(h);
-                        if mode == "background" {
-                            let scale = if layer == 0 { (fw / sw).max(fh / sh) } else { (fw / sw).min(fh / sh) };
-                            motion(&mut c, scale * 100., fw / 2., fh / 2.);
-                            if layer == 0 {
-                                let mut blur = fx("gaussian_blur")?;
-                                set(&mut blur, "blurriness", ParamValue::Float(45.));
-                                c.effects.push(blur);
-                            }
-                        } else if mode == "split" {
-                            let scale = (fw / sw).max(fh / 2. / sh) * if layer == 0 { 1.0 } else { 1.45 };
-                            motion(&mut c, scale * 100., fw / 2., if layer == 0 { fh / 4. } else { fh * 0.75 });
-                            let mut crop = fx("crop")?;
-                            let retained = (fh / 2. / scale / sh).min(1.);
-                            let margin = (1. - retained) * 50.;
-                            set(&mut crop, "top", ParamValue::Float(margin));
-                            set(&mut crop, "bottom", ParamValue::Float(margin));
-                            c.effects.push(crop);
-                        } else {
-                            motion(&mut c, (fw / sw).max(fh / sh) * 100., fw / 2., fh / 2.);
-                            let mut reframe = fx("auto_reframe")?;
-                            set(
-                                &mut reframe,
-                                "aspect",
-                                ParamValue::Choice(match o.format.as_str() {
-                                    "9:16" => 1,
-                                    "1:1" => 2,
-                                    "4:5" => 3,
-                                    _ => 4,
-                                }),
-                            );
-                            c.effects.push(reframe);
-                        }
-                        if version > 0 {
-                            let mut color = fx("brightness_contrast")?;
-                            set(&mut color, "brightness", ParamValue::Float(f64::from(version) * 2.));
-                            c.effects.push(color);
-                        }
-                        video.get_mut(layer).ok_or_else(|| err("Missing layer"))?.push(c);
-                    }
-                    at += len;
-                    part += 1;
-                }
-                let mut audio = pr
-                    .make_track_item(source, TrackKind::Audio, Tick::ZERO, TimeRange::new(start, duration), rate)
-                    .ok_or_else(|| err("Cannot create audio"))?;
-                audio.speed = speed;
-                audio.duration = output_duration;
-                let mut captions = CaptionTrack::new(filmcraft_project::TrackId(pr.alloc_id()), "Word captions".into(), CaptionFormat::Subtitle);
-                captions.style.font = o.font.clone();
-                captions.style.size = if o.caption_preset == "minimal" { 36. } else { 52. } + version as f32 * 2.;
-                captions.style.background = o.caption_preset == "boxed";
-                captions.style.outline = 3.;
-                captions.style.anchor = match o.position.as_str() {
-                    "top" => CaptionAnchor::Top,
-                    "center" => CaptionAnchor::Middle,
-                    _ => CaptionAnchor::Bottom,
-                };
-                if version % 2 == 1 || o.caption_preset == "accent" {
-                    captions.style.color = [255, 226, 90, 255];
-                }
-                if o.captions {
-                    for word in &analysis.transcript.words {
-                        let a = word.start.max(start);
-                        let b = word.end.min(end);
-                        if b <= a {
-                            continue;
-                        }
-                        let from = rate.snap_nearest(Tick(((i128::from((a - start).0) * 100) / i128::from(speed_percent)) as i64));
-                        let to = rate.snap_nearest(Tick(((i128::from((b - start).0) * 100) / i128::from(speed_percent)) as i64)).min(output_duration);
-                        if to <= from {
-                            continue;
-                        }
-                        captions.captions.push(Caption {
-                            id: filmcraft_project::ClipId(pr.alloc_id()),
-                            start: from,
-                            duration: to - from,
-                            text: word.text.clone(),
-                            speaker: None,
-                            cue_id: None,
-                            settings: format!("smotri-animation:{}", o.animation),
-                        });
-                    }
-                }
-                let q = pr.sequence_mut(id).ok_or(EngineError::NoSequence)?;
-                for (t, clips) in q.video_tracks.iter_mut().zip(video) {
-                    t.items = clips;
-                }
-                if let Some(t) = q.audio_tracks.first_mut() {
-                    t.items.push(audio)
-                }
-                if o.captions {
-                    q.caption_tracks.push(captions)
-                }
-                if let Some(item) = pr.item_mut(id) {
-                    item.metadata.insert("SmotriShort".into(), "1".into());
-                    item.metadata.insert("ShortSource".into(), source.0.to_string());
-                    item.metadata.insert("ShortStartMs".into(), proposal.start_ms.to_string());
-                    item.metadata.insert("ShortEndMs".into(), proposal.end_ms.to_string());
-                    item.metadata.insert(
-                        "Description".into(),
-                        format!(
-                            "Short from sequence {}. Editorial score {}/100 (not a virality guarantee). {}. Variant {}.",
-                            source.0,
-                            proposal.score,
-                            proposal.reason,
-                            version + 1
-                        ),
-                    );
-                }
-                ids.push(id);
-            }
-        }
-        Ok(ids)
-    })?;
-    if let Some(review) = s.shorts.as_mut() {
-        review.snapshot = s.project.clone();
-    }
-    Ok(json!({"sequences":ids}))
-}
-
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = p.get("sequences").and_then(Value::as_array).ok_or_else(|| err("Select sequences"))?;
     let folder = p.get("folder").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| err("Choose an export folder"))?;
@@ -624,6 +303,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("shorts.analyze", "Analyze vertical videos", analyze as fn(&mut Session, &Value) -> Result<Value>),
+        ("shorts.recut", "Adjust short story", analysis::recut),
+        ("shorts.frame","Adjust short webcam",analysis::frame),
+        ("shorts.templates", "Vertical video templates", templates::list),
+        ("shorts.saveTemplate", "Save vertical video template", templates::save),
+        ("shorts.deleteTemplate", "Delete vertical video template", templates::delete),
         ("shorts.status", "Vertical videos analysis status", inspect),
         ("shorts.create", "Create vertical video sequences", create),
         ("shorts.export", "Export vertical videos", export),
@@ -634,7 +318,16 @@ pub fn commands() -> Vec<CommandSpec> {
         label,
         menu: &[],
         shortcut: None,
-        params: r#"{sequence:id?,duration:30|60|90?,selected:[index]?,options:{format,layout,captions,font,position,animation,versions}?}"#,
+        params: match id {
+            "shorts.analyze"=>"{sequence:id?,scope:sequence|selection?,duration:30|60|90?,limit:1..12?,analyst:local|ollama|openai|gemini|grok?,model:string?,speech:auto|visual|fresh?,srt:path?}",
+            "shorts.frame"=>"{index:u32,part:u32,cameraRect:[x,y,w,h]|null}",
+            "shorts.recut"=>"{index:u32,parts:[{startMs:i64,endMs:i64}]}",
+            "shorts.create"=>"{selected:[index],options:object?}",
+            "shorts.saveTemplate"=>"{name:string,options:object}",
+            "shorts.deleteTemplate"=>"{name:string}",
+            "shorts.export"=>"{sequences:[id],folder:path,start:bool?}",
+            _=>"{}",
+        },
         enabled: crate::commands::always,
         run,
         journal: id == "shorts.create",
@@ -646,7 +339,7 @@ pub fn commands() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
     use filmcraft_project::transcript::Word;
-    fn fixture() -> Session {
+    pub(super) fn fixture() -> Session {
         let mut s = Session::default();
         s.execute("file.openDemoProject", json!({})).unwrap();
         let source = s.state.active_sequence.unwrap();
@@ -658,6 +351,9 @@ mod tests {
             ..Default::default()
         };
         s.shorts = Some(Review {
+            request: Request { region: Part { start_ms: 0, end_ms: 30000, camera_rect: None }, ..Default::default() },
+            origin: Default::default(),
+            cues: Default::default(),
             recognition: ("auto".into(), "whisper-base".into(), None),
             max_seconds: 30,
             job: 0,
@@ -667,7 +363,7 @@ mod tests {
             result: Arc::new(Mutex::new(Some(Analysis {
                 transcript,
                 proposals: vec![Proposal {
-                    start_ms: 1000, end_ms: 3000, title: "Тест".into(), score: 72, reason: "Законченная мысль".into()
+                    parts: vec![], start_ms: 1000, end_ms: 3000, title: "Тест".into(), score: 72, reason: "Законченная мысль".into()
                 }],
             }))),
         });
@@ -686,7 +382,7 @@ mod tests {
             q.check().unwrap();
             assert_eq!((q.settings.width, q.settings.height), (1080, 1920));
             assert!(q.duration() <= Tick(30 * TICKS_PER_SECOND));
-            assert_eq!(q.caption_tracks[0].captions.len(), 2);
+            assert_eq!(q.caption_tracks[0].captions.len(), 1);
             assert_eq!(q.audio_tracks[0].items[0].duration, q.duration());
             for c in &q.caption_tracks[0].captions {
                 assert!(c.start >= Tick::ZERO && c.start + c.duration <= q.duration());
@@ -757,7 +453,7 @@ mod tests {
             words: (0..61).map(|i| Word::new("word", Tick::from_units(i * 1000 + 100, 1000), Tick::from_units(i * 1000 + 900, 1000))).collect(),
             ..Default::default()
         };
-        let proposal = |start_ms, end_ms| Proposal { start_ms, end_ms, title: "Test".into(), score: 70, reason: "Phrase".into() };
+        let proposal = |start_ms, end_ms| Proposal { parts: vec![], start_ms, end_ms, title: "Test".into(), score: 70, reason: "Phrase".into() };
         // The model used a 60s window; snapping outward would make it 60.8s.
         let mut p = vec![proposal(500, 60500), proposal(-1, 2000), proposal(500, i64::MAX)];
         align_proposals(&mut p, &tr, 60, 61000).unwrap();
@@ -786,7 +482,7 @@ mod tests {
         let q = s.project.sequence(ItemId(made["sequences"][0].as_u64().unwrap())).unwrap();
         assert!(q.duration() >= Tick(2 * TICKS_PER_SECOND));
         assert!(q.duration() <= Tick(2 * TICKS_PER_SECOND) + Tick(q.settings.frame_rate.frame_duration().0 * 2));
-        assert_eq!(q.caption_tracks[0].captions.len(), 2);
+        assert_eq!(q.caption_tracks[0].captions.len(), 1);
         q.check().unwrap();
     }
     #[test]
@@ -842,7 +538,7 @@ mod tests {
             Ok(())
         }
         fn analyze(&self, _: &Transcript, _: u32, _: &AtomicBool) -> std::result::Result<Vec<Proposal>, String> {
-            Ok(vec![Proposal { start_ms: 100, end_ms: 600, title: "Test".into(), score: 50, reason: "Complete phrase".into() }])
+            Ok(vec![Proposal { parts: vec![], start_ms: 100, end_ms: 600, title: "Test".into(), score: 50, reason: "Complete phrase".into() }])
         }
     }
     struct FailingAnalyst;
@@ -877,7 +573,7 @@ mod tests {
         }
         q.markers.clear();
         for attempt in 0..2 {
-            s.execute("shorts.analyze", json!({"duration":30})).unwrap();
+            s.execute("shorts.analyze", json!({"duration":30,"analyst":"openai"})).unwrap();
             let deadline = web_time::Instant::now() + std::time::Duration::from_secs(30);
             while !s.jobs.last().unwrap().progress.finished.load(Ordering::Acquire) && web_time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -918,7 +614,7 @@ mod tests {
         q.markers.clear();
         let before = s.project.clone();
         for duration in [30, 60] {
-            s.execute("shorts.analyze", json!({"duration":duration})).unwrap();
+            s.execute("shorts.analyze", json!({"duration":duration,"analyst":"openai"})).unwrap();
             let deadline = web_time::Instant::now() + std::time::Duration::from_secs(30);
             while !s.jobs.last().unwrap().progress.finished.load(Ordering::Acquire) && web_time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));

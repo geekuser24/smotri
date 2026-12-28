@@ -190,6 +190,19 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
             return Some(Intent { id, params: p });
         }
     }
+    match s {
+        "проанализируй выделенный клип" | "шортсы из выделения" | "analyze selection for shorts" => {
+            return Some(Intent { id: "jarvis.shortsAnalyze", params: json!({"scope":"selection"}) });
+        }
+        "проанализируй текущую секвенцию" | "шортсы из текущей секвенции" | "analyze current sequence for shorts" =>
+        {
+            return Some(Intent { id: "jarvis.shortsAnalyze", params: json!({"scope":"active"}) });
+        }
+        "три компоновки шортсов" | "three shorts layouts" => {
+            return Some(Intent { id: "jarvis.shortsOptions", params: json!({"layouts":["cameraTop","cameraBottom","pip"]}) });
+        }
+        _ => {}
+    }
     for prefix in ["проанализируй шортсы на ", "найди фрагменты на ", "анализ шортсов на ", "analyze shorts for "]
     {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -217,6 +230,8 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
         (&["субтитры шортсов с подложкой", "shorts captions boxed"][..], "captionPreset", "boxed"),
         (&["субтитры шортсов акцент", "shorts captions accent"][..], "captionPreset", "accent"),
         (&["шортсы с размытым фоном", "shorts blurred background"][..], "layout", "background"),
+        (&["шортсы вебка сверху", "вебка сверху", "шортсы камера сверху", "shorts camera top"][..], "layout", "cameraTop"),
+        (&["шортсы вебка снизу", "вебка снизу", "шортсы камера снизу", "shorts camera bottom"][..], "layout", "cameraBottom"),
         (&["шортсы сплит скрин", "шортсы разделенный экран", "shorts split screen"][..], "layout", "split"),
         (&["шортсы автокадрирование", "shorts auto framing"][..], "layout", "auto"),
         (&["шортсы заполнить кадр", "shorts fill frame"][..], "layout", "fill"),
@@ -338,6 +353,8 @@ pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::V
             let i = index(p)?;
             let seq = app.session.project.sequences().nth(i).ok_or("Sequence number out of range")?.id;
             app.shorts.source = Some(seq);
+            app.shorts.scope = "sequence".into();
+            app.shorts.page = "analysis".into();
             app.shorts.selected.clear();
             Ok(Value::Null)
         }
@@ -356,14 +373,18 @@ pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::V
             crate::inserts::command(app, "inserts.import", json!({"id":id}))
         }
         "jarvis.shortsAnalyze" => {
-            let duration = p["duration"].as_u64().unwrap_or(if app.shorts.duration == 0 { 60 } else { app.shorts.duration as u64 });
-            let seq = app.shorts.source.or(app.session.state.active_sequence).ok_or("Select a sequence first")?;
-            let r = app.session.execute("shorts.analyze", json!({"sequence":seq,"duration":duration})).map_err(|e| e.to_string())?;
-            app.shorts.source = Some(seq);
-            app.shorts.duration = duration as u32;
-            app.shorts.selected.clear();
+            if let Some(duration) = p.get("duration") {
+                let secs = duration.as_u64().filter(|n| matches!(n, 30 | 60 | 90)).ok_or("Expected 30, 60 or 90 seconds")?;
+                app.shorts.duration = secs as u32;
+            }
+            if let Some(scope) = p.get("scope") {
+                app.shorts.scope = scope.as_str().filter(|k| matches!(*k, "selection" | "active" | "sequence")).ok_or("Invalid scope")?.to_owned();
+            }
+            let mut d = std::mem::take(&mut app.shorts);
+            let result = crate::shorts::start_analysis(app, &mut d);
+            app.shorts = d;
             app.show_panel(crate::dock::PanelKind::VerticalVideos);
-            Ok(r)
+            result
         }
         "jarvis.shortsSelect" | "jarvis.shortsSelectAll" | "jarvis.shortsPreview" => {
             let status = app.session.execute("shorts.status", json!({})).map_err(|e| e.to_string())?;
@@ -371,26 +392,20 @@ pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::V
                 return Err("Analyze the source sequence first".into());
             }
             let rows = status["proposals"].as_array().ok_or("No proposals")?;
+            app.shorts.page = "review".into();
             if id == "jarvis.shortsSelectAll" {
                 app.shorts.selected = (0..rows.len()).collect();
                 return Ok(Value::Null);
             }
             let i = index(p)?;
-            let row = rows.get(i).ok_or("Short number out of range")?;
+            rows.get(i).ok_or("Short number out of range")?;
             if id == "jarvis.shortsSelect" {
                 app.shorts.selected.insert(i);
             } else {
-                let start = row["startMs"].as_i64().ok_or("Invalid preview start")?;
-                let end = row["endMs"].as_i64().ok_or("Invalid preview end")?;
-                let end = end.checked_mul(filmcraft_time::TICKS_PER_SECOND / 1000).ok_or("Preview time overflow")?;
-                app.stop();
-                app.session.execute("sequence.open", json!({"item":status["source"]})).map_err(|e| e.to_string())?;
-                app.session
-                    .execute("playhead.set", json!({"time":start.checked_mul(filmcraft_time::TICKS_PER_SECOND/1000).ok_or("Preview time overflow")?}))
-                    .map_err(|e| e.to_string())?;
-                app.shorts.preview_source = app.session.state.active_sequence;
-                app.shorts.preview_end = Some(filmcraft_time::Tick(end));
-                app.play(1.);
+                let mut d = std::mem::take(&mut app.shorts);
+                let result = crate::shorts::preview(app, &mut d, &status, i);
+                app.shorts = d;
+                result?;
             }
             Ok(Value::Null)
         }
@@ -400,6 +415,7 @@ pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::V
                 app.shorts.created.push(id);
                 app.shorts.export_selected.insert(id);
             }
+            app.shorts.page = "export".into();
             Ok(v)
         }
         "jarvis.shortsExport" => {
@@ -410,7 +426,13 @@ pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::V
             for (k, x) in p.as_object().ok_or("Invalid options")? {
                 v[k] = x.clone();
             }
-            app.shorts.options = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            if p.get("layout").is_some() && p.get("layouts").is_none() {
+                v["layouts"] = json!([]);
+            }
+            let options: filmcraft_engine::shorts::Options = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            options.validate().map_err(|e| e.to_string())?;
+            app.shorts.options = options;
+            app.shorts.page = "design".into();
             Ok(Value::Null)
         }
         "jarvis.cleanupSilence" | "jarvis.cleanupDuplicates" => {
