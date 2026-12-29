@@ -1,6 +1,6 @@
 [package]
 name = "filmcraft-speech"
-description = "FilmCraft speech-to-text: the Transcriber trait, the Whisper model catalogue and downloader, pure-Rust Whisper inference (candle) with word timestamps, and speaker labelling"
+description = "FilmCraft speech recognition with local TinyASR and Whisper (candle), verified model downloads, word timestamps and speaker labelling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,11 +12,14 @@ workspace = true
 [features]
 default = []
 # Whisper inference on the CPU via candle (pure Rust). Off by default (and in wasm builds).
-whisper = ["dep:candle-core", "dep:candle-nn"]
+whisper = ["dep:candle-core", "dep:candle-nn", "dep:tinyasr", "dep:flate2"]
 # Model downloads over HTTPS (pure-Rust TLS: rustls + RustCrypto, OS certificate verification).
 download = ["dep:ureq", "dep:rustls", "dep:rustls-rustcrypto", "dep:tempfile"]
 
 [dependencies]
+# The crates.io 0.1.0 release predates the Apache-2.0 relicensing and streaming API v10.
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 filmcraft-time = { workspace = true }
 filmcraft-project = { workspace = true }
 serde = { workspace = true }

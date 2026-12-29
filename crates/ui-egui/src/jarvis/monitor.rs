@@ -1,9 +1,6 @@
 //! Transient, display-only microphone state. Drafts are not commands and never
 //! enter the status history, control protocol or serialized preferences.
 use super::*;
-use crate::theme::Tokens;
-use egui::{Color32, Rect, pos2, vec2};
-
 #[derive(Default)]
 pub(super) struct Monitor {
     pulse: Option<Instant>,
@@ -27,7 +24,7 @@ impl Monitor {
     pub(super) fn heard(&mut self, text: &str) {
         self.clear_draft();
         self.pulse = None;
-        self.heard = Some((Instant::now(), text.to_owned(), String::new()));
+        self.heard = Some((Instant::now(), text.split_whitespace().collect::<Vec<_>>().join(" "), String::new()));
     }
     pub(super) fn needs_reply(&self) -> bool {
         self.heard.as_ref().is_some_and(|(_, _, s)| s.is_empty())
@@ -35,7 +32,7 @@ impl Monitor {
     pub(super) fn answer(&mut self, reply: &str) {
         if let Some((at, _, s)) = &mut self.heard {
             *at = Instant::now();
-            *s = reply.replace('\n', " → ");
+            *s = reply.lines().map(str::trim).collect::<Vec<_>>().join(" → ");
         }
     }
 }
@@ -43,54 +40,36 @@ impl Jarvis {
     pub(crate) fn hearing(&self) -> bool {
         self.active && self.ready && !self.speaking && self.monitor.pulse.is_some_and(|t| t.elapsed() < Duration::from_millis(380))
     }
-}
-pub(crate) fn draw_feedback(app: &mut FilmcraftApp, ui: &egui::Ui, body: Rect) {
-    if !app.jarvis.active || !app.jarvis.ready || body.width() < 145. || body.height() < 96. {
-        return;
+
+    /// Only paint the live words in the hint strip. Keep the text out of the
+    /// persisted UI state and the status messages exposed to automation.
+    pub(crate) fn status_line(&mut self) -> Option<String> {
+        if !self.active || !self.ready {
+            return None;
+        }
+        let hearing = self.hearing();
+        let m = &mut self.monitor;
+        if m.draft.as_ref().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3)) {
+            m.clear_draft();
+        }
+        if m.heard.as_ref().is_some_and(|(t, _, _)| t.elapsed() > Duration::from_secs(8)) && self.thinking.is_none() && self.approval.is_none() {
+            m.heard = None;
+        }
+        if let Some((_, draft)) = &m.draft {
+            return Some(draft.clone());
+        }
+        if hearing {
+            return Some(tl!("Listening…").to_owned());
+        }
+        let (_, text, answer) = m.heard.as_ref()?;
+        if answer.is_empty() {
+            return Some(text.clone());
+        }
+        Some(format!("{text}   →   {answer}"))
     }
-    let hearing = app.jarvis.hearing();
-    let m = &mut app.jarvis.monitor;
-    if m.draft.as_ref().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3)) {
-        m.clear_draft();
-    }
-    if m.heard.as_ref().is_some_and(|(t, _, _)| t.elapsed() > Duration::from_secs(8)) && app.jarvis.thinking.is_none() && app.jarvis.approval.is_none() {
-        m.heard = None;
-    }
-    let (query, reply) = if let Some((_, draft)) = &m.draft {
-        (draft.as_str(), "")
-    } else if hearing {
-        (tl!("Listening…"), "")
-    } else if let Some((_, text, answer)) = &m.heard {
-        (text.as_str(), answer.as_str())
-    } else {
-        return;
-    };
-    let p = ui.painter();
-    let accent = Color32::from_rgb(128, 235, 202);
-    let width = (body.width() - 42.).min(580.);
-    let layout = |text: String, color, rows| {
-        let mut job = egui::text::LayoutJob::simple_singleline(text, Tokens::ui(13.), color);
-        job.wrap.max_width = width;
-        job.wrap.max_rows = rows;
-        p.layout_job(job)
-    };
-    // Keep the newest words visible even on narrow timelines.
-    let max_chars = ((width / 8.) as usize).max(8);
-    let mut query = query.to_owned();
-    if m.draft.is_some() && query.chars().count() > max_chars {
-        query = format!("…{}", query.chars().skip(query.chars().count().saturating_sub(max_chars)).collect::<String>());
-    }
-    let top = layout(query, Color32::WHITE, 1);
-    let bottom = (!reply.is_empty()).then(|| layout(format!("{} · {reply}", options::name(&app.jarvis.config.wake_name)), accent, 2));
-    let size = vec2(top.size().x.max(bottom.as_ref().map_or(0., |g| g.size().x)) + 26., top.size().y + bottom.as_ref().map_or(0., |g| g.size().y + 4.) + 16.);
-    let rect = Rect::from_min_size(pos2(body.left() + 8., body.bottom() - size.y - 8.), size);
-    p.rect_filled(rect, 7., Color32::from_black_alpha(229));
-    p.rect_filled(Rect::from_min_size(rect.min + vec2(5., 7.), vec2(2., size.y - 14.)), 1., accent);
-    let at = rect.min + vec2(14., 8.);
-    let row = at + vec2(0., top.size().y + 4.);
-    p.galley(at, top, Color32::WHITE);
-    if let Some(g) = bottom {
-        p.galley(row, g, accent);
+
+    pub(crate) fn dismiss_status(&mut self) {
+        self.monitor = Monitor::default();
     }
 }
 
@@ -153,6 +132,58 @@ mod tests {
         assert_eq!(app.session.state.selected_effect.as_ref().unwrap().effect, "gaussian_blur");
         assert_ne!(app.session.project, before);
     }
+    #[test]
+    fn long_draft_is_clipped_to_the_hint_strip_beside_export_progress() {
+        let (mut app, c) = fixture();
+        let ctx = egui::Context::default();
+        let draft = "Jarvis, select the second clip. ".repeat(8);
+        c.borrow_mut().events.push_back(Event::Partial(draft.clone()));
+        tick(&mut app, &ctx);
+        app.session.jobs.push(filmcraft_engine::Job { id: 1, label: "Export".into(), progress: Default::default(), result: Default::default() });
+        let sb = egui::Rect::from_min_size(egui::pos2(0., 500.), egui::vec2(640., 20.));
+        let tokens = app.tokens;
+        let mut frame = ctx.run_ui(Default::default(), |ui| app.status_bar(ui, sb, &tokens));
+        let drawn = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == draft.trim() => Some((s.clip_rect, t)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(drawn.len(), 1);
+        let (clip, label) = drawn[0];
+        assert!(sb.contains_rect(clip) && clip.right() < sb.right() - 150.);
+        assert!(label.pos.x < clip.left());
+        assert!((label.pos.x + label.galley.size().x - clip.right()).abs() < 1.);
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn dictation_occupies_only_the_transient_hint_line() {
+        let (mut app, c) = fixture();
+        let ctx = egui::Context::default();
+        c.borrow_mut().events.extend([Event::Activity, Event::Partial("Джарвис,\nвыдели   второй".into())]);
+        tick(&mut app, &ctx);
+        assert_eq!(app.jarvis.status_line().as_deref(), Some("Джарвис, выдели второй"));
+        assert!(!app.ui.status.contains("выдели"));
+        assert!(app.session.state.selection.is_empty());
+        c.borrow_mut().events.push_back(say("Jarvis… ‘Выдели’, второй клип!"));
+        tick(&mut app, &ctx);
+        let line = app.jarvis.status_line().unwrap();
+        assert!(line.starts_with("Jarvis… ‘Выдели’, второй клип!   →   "), "{line}");
+        assert!(line.contains("#2"));
+        assert_eq!(app.session.state.selection.len(), 1);
+        assert!(c.borrow().requests.is_empty());
+        app.jarvis.monitor.heard.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(9);
+        assert!(app.jarvis.status_line().is_none());
+        app.jarvis.monitor.draft("тест");
+        app.jarvis.dismiss_status();
+        assert!(app.jarvis.status_line().is_none());
+        app.jarvis.monitor.draft("мой пароль");
+        assert!(app.jarvis.status_line().is_none());
+    }
+
     #[test]
     fn speech_preview_cannot_execute_and_feedback_names_the_action() {
         let (mut app, c) = fixture();

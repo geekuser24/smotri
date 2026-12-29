@@ -208,7 +208,23 @@ fn start(s: &mut Session, p: &Value, remove: bool) -> Result<Value> {
             if tr.source.trim().is_empty() {
                 tr.source = recognizer.id();
             }
-            let ranges = if remove { pause_ranges(&audible, &tr, begin, q.settings.frame_rate, voice_only, &audio_spans(&q)) } else { Vec::new() };
+            let ranges = if remove {
+                let speech = recognizer
+                    .speech_probabilities(&audio, &mut |fraction, status| {
+                        if fraction.is_finite() {
+                            prog.done.store(90 + (fraction.clamp(0., 1.) * 5.) as u64, Ordering::Relaxed);
+                        }
+                        *lock(&prog.status) = status.into();
+                        !prog.cancel.load(Ordering::Acquire)
+                    })
+                    .map_err(|e| err(e.to_string()))?;
+                if let Some(scores) = &speech {
+                    crate::audio_cleanup::validate_probabilities(scores, audible.len())?;
+                }
+                pause_ranges(&audible, &tr, begin, q.settings.frame_rate, voice_only, &audio_spans(&q), speech.as_deref())
+            } else {
+                Vec::new()
+            };
             check_cancel()?;
             std::fs::create_dir_all(&base).map_err(|e| err(e.to_string()))?;
             let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
@@ -321,7 +337,15 @@ fn audio_spans(q: &Sequence) -> Vec<TimeRange> {
 /// Protect 100 ms before / 160 ms after speech. All-layer mode removes only sustained quiet
 /// windows; voice-only mode uses waveform energy to extend speech edges by at most 150 ms.
 /// Existing timeline gaps are not recorded silence. Never ripple through one.
-fn pause_ranges(audible: &[bool], tr: &Transcript, start: Tick, rate: FrameRate, voice_only: bool, spans: &[TimeRange]) -> Vec<TimeRange> {
+fn pause_ranges(
+    audible: &[bool],
+    tr: &Transcript,
+    start: Tick,
+    rate: FrameRate,
+    voice_only: bool,
+    spans: &[TimeRange],
+    speech: Option<&[f32]>,
+) -> Vec<TimeRange> {
     if tr.words.is_empty() || spans.is_empty() {
         return Vec::new();
     }
@@ -332,6 +356,13 @@ fn pause_ranges(audible: &[bool], tr: &Transcript, start: Tick, rate: FrameRate,
         let end = b.min(protected.len());
         if let Some(slice) = protected.get_mut(a..end) {
             slice.fill(true);
+        }
+    }
+    // Protect quiet syllables even if the recognizer omitted them. The third-party
+    // detector may veto a cut, but cannot create new deletion ranges by itself.
+    if let Some(scores) = speech {
+        for (keep, score) in protected.iter_mut().zip(scores) {
+            *keep |= *score >= crate::audio_cleanup::MAX_QUIET_SPEECH_PROBABILITY;
         }
     }
     let initial = voice_only.then(|| protected.clone());
@@ -566,12 +597,12 @@ mod tests {
         let tr = Transcript { words: vec![Word::new("word", hour, hour + Tick::from_units(500, 1000))], ..Default::default() };
         let spans = [TimeRange::new(begin, Tick::from_units(2, 1)), TimeRange::new(begin + hour, Tick::from_units(4, 1))];
         let audible = vec![false; 360_400];
-        let ranges = pause_ranges(&audible, &tr, begin, FrameRate::FPS_25, false, &spans);
+        let ranges = pause_ranges(&audible, &tr, begin, FrameRate::FPS_25, false, &spans, None);
         assert_eq!(ranges.len(), 2);
         assert!(ranges[0].end() <= spans[0].end());
         assert!(ranges[1].start >= begin + hour + Tick::from_units(660, 1000));
         assert_eq!(ranges[1].end(), spans[1].end() - Tick::from_units(40, 1000));
-        assert!(pause_ranges(&audible, &Transcript::default(), begin, FrameRate::FPS_25, true, &spans).is_empty());
+        assert!(pause_ranges(&audible, &Transcript::default(), begin, FrameRate::FPS_25, true, &spans, None).is_empty());
     }
 
     #[test]
@@ -704,15 +735,23 @@ mod tests {
             tr.words.push(filmcraft_project::transcript::Word::new("word", filmcraft_speech::seconds_tick(a), filmcraft_speech::seconds_tick(b)));
         }
         let spans = [TimeRange::new(Tick::ZERO, Tick::from_units(4, 1))];
-        let ranges = pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, false, &spans);
+        let ranges = pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, false, &spans, None);
         assert!(!ranges.is_empty());
         for r in &ranges {
             for w in &tr.words {
                 assert!(r.end() <= w.start - Tick(TICKS_PER_SECOND / 10) || r.start >= w.end + Tick(TICKS_PER_SECOND * 16 / 100));
             }
         }
+        let mut scores = vec![0.; audio.len()];
+        scores[170..200].fill(0.9);
+        let voice = TimeRange::from_bounds(Tick::from_units(17, 10), Tick::from_units(2, 1));
+        for mode in [false, true] {
+            let protected = pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, mode, &spans, Some(&scores));
+            assert!(!protected.is_empty());
+            assert!(protected.iter().all(|r| !r.overlaps(&voice)));
+        }
         audio.fill(true);
-        assert!(pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, false, &spans).is_empty());
-        assert!(!pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, true, &spans).is_empty());
+        assert!(pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, false, &spans, None).is_empty());
+        assert!(!pause_ranges(&audio, &tr, Tick::ZERO, FrameRate::FPS_25, true, &spans, None).is_empty());
     }
 }

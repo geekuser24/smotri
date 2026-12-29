@@ -28,7 +28,8 @@ pub(super) fn progress(app: &mut FilmcraftApp, ctx: &egui::Context) {
             Some(Ok(p)) if p < 100 => app.jarvis.installing = Some(p),
             Some(outcome) => {
                 app.jarvis.installing = None;
-                app.jarvis.install_message = outcome.map_or_else(|e| e, |_| format!("{} · {}", app.jarvis.install_model, tl!("Model installed")));
+                app.jarvis.install_message =
+                    outcome.map_or_else(|e| i18n::t(&e).to_owned(), |_| format!("{} · {}", app.jarvis.install_model, tl!("Model installed")));
                 app.status(app.jarvis.install_message.clone());
                 break;
             }
@@ -36,6 +37,14 @@ pub(super) fn progress(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 }
+fn effective_provider<'a>(app: &FilmcraftApp, provider: &'a str) -> &'a str {
+    match provider {
+        "auto" if !app.jarvis.key.trim().is_empty() || app.jarvis.host.as_ref().is_some_and(|h| h.has_key()) => "eleven",
+        "auto" => "local",
+        p => p,
+    }
+}
+
 pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value) {
     let mut wake_name = values["jarvis"]["wakeName"].as_str().unwrap_or_default().to_owned();
     ui.horizontal(|ui| {
@@ -67,19 +76,16 @@ pub(super) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value
         });
         app.auto.add_response("settings.jarvis.provider", &r.response, "Speech recognition");
     });
-    let eleven = app.jarvis.host.as_ref().is_some_and(|h| h.has_key()) || !app.jarvis.key.trim().is_empty();
-    let effective = match provider.as_str() {
-        "auto" if eleven => "eleven",
-        "auto" => "local",
-        p => p,
-    };
-    ui.small(match effective {
+    ui.small(match effective_provider(app, &provider) {
         "eleven" => tl!("Microphone audio streams to ElevenLabs while listening."),
+        "tinyasr" => tl!("TinyASR detects the language offline. Say commands in Russian or English. No API key required."),
         "local" => tl!("Whisper recognizes speech on this computer. No API key required."),
         "live" => tl!("Speech streams to OpenAI. A pause ends the command."),
         _ => tl!("Each spoken phrase is sent to OpenAI after a pause."),
     });
-    if matches!(provider.as_str(), "local" | "auto") {
+    if provider == "tinyasr" {
+        model_install(app, ui, "tinyasr", "speech.install");
+    } else if matches!(provider.as_str(), "local" | "auto") {
         model_install(app, ui, "whisper-base", "jarvis.install");
     }
     if matches!(provider.as_str(), "eleven" | "auto") {
@@ -160,14 +166,20 @@ fn openai_field(app: &mut FilmcraftApp, ui: &mut egui::Ui, widget: &str) {
     }
 }
 fn model_install(app: &mut FilmcraftApp, ui: &mut egui::Ui, id: &str, widget: &str) {
-    let installed = app.jarvis.host.as_ref().is_some_and(|h| h.local_installed(id));
+    let Some(host) = app.jarvis.host.as_ref() else {
+        ui.small(tl!("Speech models and API keys require the desktop app."));
+        return;
+    };
+    let installed = host.local_installed(id);
     ui.horizontal_wrapped(|ui| {
         if let Some(percent) = app.jarvis.installing {
-            ui.label(&app.jarvis.install_model);
+            ui.label(if app.jarvis.install_model == "tinyasr" { "TinyASR" } else { app.jarvis.install_model.as_str() });
             ui.add(egui::ProgressBar::new(f32::from(percent) / 100.).show_percentage().desired_width(220.));
         } else {
             let label = if installed {
                 tl!("Verify and repair")
+            } else if id == "tinyasr" {
+                tl!("Install TinyASR")
             } else if id == "whisper-base" {
                 tl!("Install Whisper base")
             } else {
@@ -178,16 +190,24 @@ fn model_install(app: &mut FilmcraftApp, ui: &mut egui::Ui, id: &str, widget: &s
             if r.clicked()
                 && let Err(e) = menus::invoke(app, ui.ctx(), widget, json!({"model":id}))
             {
-                app.jarvis.install_message = e;
+                app.jarvis.install_message = i18n::t(&e).to_owned();
                 app.jarvis.install_model = id.to_owned();
             }
             if installed {
-                ui.label(if id == "whisper-base" { tl!("Whisper base is installed") } else { tl!("Model installed") });
+                ui.label(match id {
+                    "tinyasr" => tl!("TinyASR is installed"),
+                    "whisper-base" => tl!("Whisper base is installed"),
+                    _ => tl!("Model installed"),
+                });
             } else if let Some(size) = filmcraft_engine::settings::speech_model_size(id) {
-                ui.small(format!("{} MB", size.div_ceil(1_000_000)));
+                let mb = if id == "tinyasr" { format!("{:.2}", size as f64 / 1_000_000.) } else { size.div_ceil(1_000_000).to_string() };
+                ui.small(tlf!("{mb} MB", mb = if i18n::current() == i18n::Language::Ru { mb.replace('.', ",") } else { mb }));
             }
         }
     });
+    if id == "tinyasr" {
+        ui.small(tl!("One download for Jarvis and media transcription."));
+    }
     if id == app.jarvis.install_model && !app.jarvis.install_message.is_empty() && (!installed || !app.jarvis.install_message.ends_with(tl!("Model installed")))
     {
         ui.small(&app.jarvis.install_message);
@@ -200,10 +220,11 @@ pub(crate) fn batch_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: 
         ui.small(tl!("Speech models and API keys require the desktop app."));
         return;
     }
-    let has_key = app.jarvis.host.as_ref().is_some_and(|h| h.has_key()) || !app.jarvis.key.trim().is_empty();
-    let local = provider == "local" || (provider == "auto" && !has_key);
     ui.small(tl!("Applies to transcripts, duplicate takes, speech protection and the audio step of Vertical Videos. Microphone recognition is configured separately in Jarvis."));
-    if local {
+    if provider == "tinyasr" {
+        ui.small(tl!("TinyASR works offline without an API key. Detect Russian, English or Ukrainian automatically, or choose a language below."));
+        model_install(app, ui, "tinyasr", "speech.install");
+    } else if effective_provider(app, provider) == "local" {
         ui.small(tl!("Audio is transcribed locally. No API key is needed."));
     } else {
         let service = if provider == "whisper" { "OpenAI · Whisper 1" } else { "ElevenLabs · Scribe v2" };
@@ -244,5 +265,82 @@ fn interpreter_key(app: &mut FilmcraftApp, ui: &mut egui::Ui, interpreter: &str)
 pub(crate) fn shared_interpreter_keys_ui(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     for provider in ["gemini", "grok"] {
         interpreter_key(app, ui, provider);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Host {
+        installed: bool,
+    }
+
+    impl VoiceHost for Host {
+        fn has_key(&self) -> bool {
+            panic!("local setup must not access cloud credentials")
+        }
+        fn save_key(&mut self, _: &str) -> Result<(), String> {
+            panic!("local setup must not change any key")
+        }
+        fn start(&mut self) -> Result<(), String> {
+            panic!("install must not activate the microphone")
+        }
+        fn stop(&mut self) {}
+        fn poll(&mut self) -> Option<Event> {
+            None
+        }
+        fn local_installed(&self, id: &str) -> bool {
+            self.installed && id == "tinyasr"
+        }
+        fn install(&mut self, id: &str) -> Result<(), String> {
+            assert_eq!(id, "tinyasr");
+            Ok(())
+        }
+        fn installation(&mut self) -> Option<Result<u8, String>> {
+            self.installed = true;
+            Some(Ok(100))
+        }
+    }
+
+    impl filmcraft_engine::SpeechHost for Host {
+        fn recognizer(&self, _: &str, _: &str) -> Arc<dyn filmcraft_speech::Transcriber> {
+            panic!("settings must not start a transcription")
+        }
+    }
+
+    #[test]
+    fn tinyasr_install_in_jarvis_is_shared_with_media_settings() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        i18n::set_current(i18n::Language::En);
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        app.jarvis.host = Some(Box::new(Host::default()));
+        app.session.speech_host = Some(Arc::new(Host::default()));
+        let mut h = Harness::builder().with_size(egui::vec2(850., 720.)).build_ui_state(
+            |ui, app: &mut FilmcraftApp| {
+                app.auto.begin_frame();
+                progress(app, ui.ctx());
+                let mut values = app.session.prefs.to_value();
+                if app.jarvis.install_model.is_empty() {
+                    show(app, ui, &mut values);
+                } else {
+                    batch_settings(app, ui, &values);
+                }
+            },
+            app,
+        );
+        h.run_steps(3);
+        assert!(h.state().auto.find("jarvis.apiKey").is_none());
+        h.get_by_label("Install TinyASR").click();
+        h.run_steps(4);
+        assert_eq!(h.state().jarvis.install_model, "tinyasr");
+        assert!(h.state().auto.find("jarvis.apiKey").is_none());
+        assert!(h.query_by_label("TinyASR is installed").is_some());
+        h.get_by_label("Verify and repair").click();
+        h.run_steps(4);
+        assert!(h.state().jarvis.installing.is_none());
+        assert!(!h.state().jarvis.active);
     }
 }

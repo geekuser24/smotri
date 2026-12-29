@@ -348,7 +348,7 @@ pub(super) fn parse(text: &str) -> Option<Intent> {
     let mut chars = text.chars().peekable();
     let mut digit = false;
     while let Some(c) = chars.next() {
-        if matches!(c, '-' | '−') && chars.clone().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit())
+        if matches!(c, '-' | '−' | '–' | '—') && chars.clone().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit())
             || digit && matches!(c, '.' | ',' | '/' | ':') && chars.peek().is_some_and(char::is_ascii_digit)
         {
             return None;

@@ -14,6 +14,7 @@ use std::{
 use waveform::Waveform;
 mod matching;
 mod waveform;
+pub(crate) use waveform::{MAX_QUIET_SPEECH_PROBABILITY, validate_probabilities};
 
 fn err(s: impl Into<String>) -> EngineError {
     EngineError::Other(s.into())
@@ -236,29 +237,35 @@ fn start(s: &mut Session, p: &Value) -> Result<Value> {
             }
             check_cancel()?;
             let duration = Tick::from_units(frames, 16000);
-            let tr = if let Some(recognizer) = recognizer {
-                let tr = recognizer
-                    .transcribe(&audio, &options, &mut |f, status| {
-                        if f.is_finite() {
-                            progress.done.store(60 + (f.clamp(0., 1.) * 35.) as u64, Ordering::Relaxed);
-                        }
-                        *lock(&progress.status) = status.chars().take(512).collect();
-                        !progress.cancel.load(Ordering::Relaxed)
-                    })
-                    .map_err(|e| err(e.to_string()))?;
+            let (tr, speech) = if let Some(recognizer) = recognizer {
+                let report = |base: u64, weight: f32, f: f32, status: &str| {
+                    if f.is_finite() {
+                        progress.done.fetch_max(base + (f.clamp(0., 1.) * weight) as u64, Ordering::Relaxed);
+                    }
+                    *lock(&progress.status) = status.chars().take(512).collect();
+                    !progress.cancel.load(Ordering::Relaxed)
+                };
+                let tr = recognizer.transcribe(&audio, &options, &mut |f, status| report(60, 30., f, status)).map_err(|e| err(e.to_string()))?;
+                check_cancel()?;
                 waveform::validate_transcript(&tr, duration)?;
-                Some(tr)
+                let speech = recognizer.speech_probabilities(&audio, &mut |f, status| report(90, 5., f, status)).map_err(|e| err(e.to_string()))?;
+                check_cancel()?;
+                if let Some(probabilities) = &speech {
+                    waveform::validate_probabilities(probabilities, peaks.len())?;
+                }
+                (Some(tr), speech)
             } else {
-                None
+                (None, None)
             };
             drop(audio);
             check_cancel()?;
+            progress.done.store(95, Ordering::Relaxed);
             *lock(&progress.status) = if duplicates { "Comparing takes" } else { "Finding silent intervals" }.into();
-            let wave = Waveform { peaks: &peaks, begin, end: begin + duration, rate: q.settings.frame_rate, spans: &spans };
+            let wave = Waveform { peaks: &peaks, speech: speech.as_deref(), begin, end: begin + duration, rate: q.settings.frame_rate, spans: &spans };
             let mut analysis = wave.levels(threshold, auto);
             if duplicates {
                 analysis.similarity_percent = similarity;
-                wave.find_takes(tr.as_ref().ok_or_else(|| err("No transcript"))?, &mut analysis)?;
+                wave.find_takes(tr.as_ref().ok_or_else(|| err("No transcript"))?, &mut analysis, auto)?;
                 analysis.groups = matching::group(&analysis.candidates, &analysis.candidate_speakers, similarity)?;
             } else {
                 analysis.ranges = wave.silence(tr.as_ref(), analysis.threshold_db, minimum, padding);
@@ -546,8 +553,14 @@ mod tests {
     ) -> Analysis {
         let mut peaks = vec![];
         waveform::append_peaks(&mut peaks, &[audio.to_vec()], audio.len()).unwrap();
-        let wave =
-            Waveform { peaks: &peaks, begin, end: begin + Tick::from_units(audio.len() as i64, 16000), rate: FrameRate::new(TICKS_PER_SECOND, frame.0), spans };
+        let wave = Waveform {
+            peaks: &peaks,
+            speech: None,
+            begin,
+            end: begin + Tick::from_units(audio.len() as i64, 16000),
+            rate: FrameRate::new(TICKS_PER_SECOND, frame.0),
+            spans,
+        };
         let mut a = wave.levels(threshold, auto);
         a.ranges = wave.silence(tr, a.threshold_db, minimum, padding);
         a
@@ -555,10 +568,16 @@ mod tests {
     fn find_takes(tr: &Transcript, audio: &[f32], begin: Tick, frame: Tick, spans: &[TimeRange], threshold: f32) -> Vec<Take> {
         let mut peaks = vec![];
         waveform::append_peaks(&mut peaks, &[audio.to_vec()], audio.len()).unwrap();
-        let wave =
-            Waveform { peaks: &peaks, begin, end: begin + Tick::from_units(audio.len() as i64, 16000), rate: FrameRate::new(TICKS_PER_SECOND, frame.0), spans };
+        let wave = Waveform {
+            peaks: &peaks,
+            speech: None,
+            begin,
+            end: begin + Tick::from_units(audio.len() as i64, 16000),
+            rate: FrameRate::new(TICKS_PER_SECOND, frame.0),
+            spans,
+        };
         let mut a = wave.levels(threshold, false);
-        wave.find_takes(tr, &mut a).unwrap();
+        wave.find_takes(tr, &mut a, false).unwrap();
         a.candidates
     }
     #[test]
@@ -596,7 +615,7 @@ mod tests {
         peaks[240..].fill(0.1);
         let begin = ms(5_619_374);
         let rate = FrameRate::new(37_516, 1000);
-        let wave = Waveform { peaks: &peaks, begin, end: begin + ms(3000), rate, spans: &[TimeRange::new(begin, ms(3000))] };
+        let wave = Waveform { peaks: &peaks, speech: None, begin, end: begin + ms(3000), rate, spans: &[TimeRange::new(begin, ms(3000))] };
         let cuts = wave.silence(None, -42., 400, 120);
         assert_eq!(cuts.len(), 1);
         for at in [cuts[0].start, cuts[0].end()] {

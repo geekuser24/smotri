@@ -201,8 +201,8 @@ pub fn settings(app: &mut FilmcraftApp, ui: &mut Ui) {
         "Local scoring needs no key. Install a model to use Ollama. Cloud services may charge for use.",
     ));
     ui.small(l(
-        "Выбор модели распознавания и загрузка Whisper доступны в разделе «Анализ медиа и расшифровка».",
-        "Choose a speech model or download Whisper in Media Analysis & Transcription.",
+        "Выбрать сервис и скачать TinyASR или Whisper можно в разделе «Анализ медиа и расшифровка».",
+        "Choose a speech service or download TinyASR or Whisper in Media Analysis & Transcription.",
     ));
     ui.separator();
     ui.strong(l("Общие ключи с Jarvis", "API keys shared with Jarvis"));

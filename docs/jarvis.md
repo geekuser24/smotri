@@ -2,11 +2,12 @@
 
 ## Get started
 
-1. Open **Settings → Jarvis** and choose **Speech recognition**. To work offline, select
-   **Local · Whisper base**, click **Install Whisper base** while online (about 293 MB),
-   and leave **Interpret unrecognized phrases with AI** off. Use **Verify and repair**
-   if the model files are missing or damaged. Local recognition requires a build with
-   the `whisper` feature, enabled by default in the desktop app.
+1. Open **Settings → Jarvis → Speech recognition** and choose **Local · TinyASR**.
+   New installations start with this choice. Existing preferences keep their provider,
+   including **Automatic**. Click **Install TinyASR** while online (39.22 MB) and wait
+   for **TinyASR is installed**. If you already installed it for media transcription,
+   you can use it immediately. Leave **Interpret unrecognized phrases with AI** off
+   for offline commands.
 2. Keep the default **Jarvis** / **Джарвис** or set **Wake name**. A custom name
    replaces the default and appears on the header button. Use up to four words and
    32 characters, with letters, digits, spaces, hyphens or straight apostrophes.
@@ -23,14 +24,32 @@
    session. Click again to start with the new settings. Clearing **Enable Jarvis**
    also hides the button and blocks activation until re-enabled.
 
+If a model fails verification, click **Verify and repair** or **Install TinyASR**.
+Both actions check the local files and download only missing or damaged ones.
+To use Whisper instead, select **Local · Whisper base** and click **Install Whisper
+base** (about 293 MB). Both local recognizers require the desktop app's default
+`whisper` build feature.
+
 ## What you see while speaking
 
 The outline of the header button pulses when the microphone detects sound. The
-lower-left overlay shows **Listening…**, a draft when available, then your request
-and the action, question or error. Check the reply before repeating a command.
+status bar at the bottom of the editor temporarily replaces tool hints with
+**Listening…**, live words when available, then the request and its result.
+Long phrases scroll within the line, leaving room for export progress. Click the
+line to clear it. Hiding the status bar also hides live dictation. Check the
+reply before repeating a command.
 The outline indicates audio activity. Wait for the reply to see whether Jarvis
 understood the request.
 
+Say the name and action together, e.g. “Jarvis, stop playback” or «Джарвис,
+открой окно эффектов». You can also pause after the name for up to four seconds.
+The parser ignores stray speech punctuation and quotation marks, while preserving
+negations and rejecting ambiguous signed or fractional clip numbers. Only final
+speech can trigger a command.
+
+- **TinyASR** processes speech locally as you talk. It checks the language again
+  during longer commands, so even the beginning of a draft can change. A pause ends
+  the turn. Jarvis waits for the final phrase before acting on any part of it.
 - **ElevenLabs** and **OpenAI Live** show partial transcripts as the service returns
   them. Words can change while you are speaking.
 - **Local Whisper** can show drafts for longer phrases. If a draft takes too long,
@@ -44,7 +63,8 @@ and UI inspection. Only a final transcript can trigger an action or an AI reques
 
 | Setting | What the app does while listening |
 | --- | --- |
-| Automatic (`auto`, default) | Uses ElevenLabs when an ElevenLabs key is available, otherwise local Whisper. It does not switch services after a connection error. |
+| Local · TinyASR (`tinyasr`, default) | Detects Russian, English or Ukrainian for each microphone turn on this computer. Works offline after installation, even with a saved cloud key. |
+| Automatic (`auto`) | Uses ElevenLabs when an ElevenLabs key is available, otherwise local Whisper base. It does not switch services after a connection error. |
 | Local · Whisper base (`local`) | Recognizes microphone speech on this computer using the verified model cache. Language detection favors Russian and English. No API key is needed. |
 | ElevenLabs · Scribe v2 Realtime (`eleven`) | Streams microphone audio to ElevenLabs. A server-detected pause of about 0.85 seconds ends a turn. This mode also supports spoken shake questions. |
 | OpenAI · GPT Live Transcribe (`live`) | Streams detected speech to OpenAI and commits each turn after a pause. Completed transcripts are processed in speech order. |
@@ -60,9 +80,10 @@ check the selected service, key and quota, then click the header button to recon
 **Settings → Jarvis** controls the microphone. Choose the [transcription service](transcripts.md#choosing-a-service)
 separately in **Settings → Media Analysis & Transcription**. That setting applies to project
 audio, including clip and timeline transcripts, speech protection, duplicate takes and the
-audio step of Vertical Videos. To keep both microphone and project audio on this computer,
-choose **Local** in both settings and install the required models. Online searches, optional
-AI interpretation and Vertical Videos scoring can still contact external services.
+audio step of Vertical Videos. To keep both audio sources local with a single download,
+choose **Local · TinyASR** in both places. Setting a language for project audio leaves
+microphone language detection unchanged. Online searches, optional AI interpretation
+and cloud scoring in Vertical Videos can still send text to external services.
 
 Stop listening before entering keys in **Settings → Jarvis**. Choose Automatic or
 ElevenLabs for the ElevenLabs field. The OpenAI field appears for OpenAI recognition
@@ -92,7 +113,7 @@ cannot be recalled.
 ## Finding and speaking commands
 
 Start the phrase with the wake name. Saying it alone arms the next final segment for
-four seconds. The default name accepts common variants such as «джервис» and «жарвис».
+four seconds. The default name accepts variants such as «Джарвіс», «джервис» and «жарвис».
 Only final transcripts can execute. Ordinary transcripts over 512 characters or delayed
 more than three seconds in the editor queue are ignored.
 
@@ -106,6 +127,8 @@ the current interface language. These include English, Russian, Ukrainian, Spani
 Brazilian Portuguese, French, German, Italian, Indonesian, Japanese, Korean and
 Simplified Chinese. Coverage varies by translation. The conversational grammar and
 multi-step examples focus on Russian and English.
+TinyASR recognizes speech in three languages. Use Russian or English for conversational
+commands and check Ukrainian menu labels in the phrase preview.
 
 - Use the exact button label or full menu path, for example “command Sequence Add Edit”,
   «нажми кнопку развернуть все дорожки», “press increase video tracks height” or
@@ -136,6 +159,8 @@ clipboard. “Split” cuts at the playhead.
 | Adjust | добавь переход, сгруппируй, настрой скорость, громче, выбери лезвие | add video transition, group, speed duration, louder, razor tool |
 | Files | сохрани проект, импорт медиа, экспорт видео, экспорт кадра | save project, import media, export video, export frame |
 | Playback and listening | играй, пауза, выключись | play, pause, stop listening |
+| Open the Effects panel | открой окно эффектов | open effects panel |
+| Create captions from an existing transcript | добавь субтитры | add captions |
 
 ### Numbers, time and tracks
 
@@ -284,6 +309,10 @@ Another overlapping use of the same source stays out of that render. Say «ра�
 “transcribe timeline” for the full mix, including effects and routing. Each background job
 processes up to two hours of mono 16 kHz audio.
 
+**Local · TinyASR** uses the shared offline model and selects one language for the entire
+recording. See [Choosing a service](transcripts.md#choosing-a-service) for manual language
+selection and multilingual recordings.
+
 **Automatic** sends project audio to ElevenLabs Scribe v2 when an ElevenLabs key is configured.
 Otherwise it uses the installed local Whisper model. You can explicitly select **Local · Whisper**
 (Tiny, Base or Small), **ElevenLabs · Scribe v2** or **OpenAI · Whisper 1**. The app uses the
@@ -298,6 +327,12 @@ and a transcript in ticks relative to the WAV. The editor imports the WAV into a
 audio sequence. Keep the WAV with the project. Voice commands leave the working sequence
 active. Open the dated sequence in **Text → Transcript** to review it. Desktop transcription
 from the Text panel or the Transcribe Sequence dialog opens the result automatically.
+
+To make captions, activate the sequence whose transcript you want to use, then say
+«Джарвис, добавь субтитры» or “Jarvis, add captions”. This creates a caption track from
+the words already on that sequence. If it has no transcript, transcribe it first.
+
+With TinyASR, speech detection also protects quiet syllables that the transcript missed.
 
 **The following explicitly scoped pause-removal commands apply cuts immediately**
 after successful analysis. For a review first, select clips and say “analyze silence”
@@ -481,8 +516,9 @@ selected audio sample can be up to two hours. Analysis leaves the project unchan
    400 ms of removable silence after padding and frame alignment.
 2. Enable **Protect words using transcription** if you need to preserve quiet speech.
    This uses the selected transcription service and protects an extra 150 ms before and
-   200 ms after recognized words. Without this option, silence analysis runs locally
-   and needs no API key or speech model.
+   200 ms after recognized words. With TinyASR, a local voice activity detector also
+   protects likely speech between words, even if the recognizer missed a syllable.
+   Without this option, silence analysis runs locally and needs no API key or speech model.
 3. Run the analysis. Each row shows the start and duration of a proposed cut.
    **Preview** plays it at normal speed with up to half a second of context on each side.
    **Checked means remove.** Clear a checkbox to keep that pause. Use **Deselect all**
@@ -498,7 +534,10 @@ Very quiet speech can still fall below the threshold, so listen before applying.
 
 ### Review duplicate takes
 
-The app transcribes the selected audio and splits takes at pauses longer than 450 ms.
+The app transcribes the selected audio and splits takes at word gaps longer than 450 ms
+that include at least 220 ms of continuous quiet. With TinyASR, it checks both the signal
+level and the probability of speech around each cut. A noisy pause can qualify under the
+automatic threshold, but a likely voice can veto a cut even at a low level.
 A candidate needs 3–100 words and quiet frame-aligned edges 100–350 ms outside the spoken
 phrase. The editor checks the waveform at the actual cut positions, stays inside the selected
 audio span and protects neighbouring words. A phrase spanning multiple speaker labels is
@@ -611,10 +650,13 @@ below the silence and duplicate-take commands.
 
 - `jarvis.toggle {}` switches listening on or off. `app.settings.jarvis {}`
   opens preferences. `jarvis.settings` is an alias.
-- `jarvis.install {}` installs or verifies Whisper base for microphone recognition.
+- `speech.install {"model":"tinyasr"}` starts installation or verification for both
+  microphone and media recognition. Wait for completion in Settings. Installation
+  leaves the provider choices unchanged. `jarvis.install {}` installs or verifies Whisper base.
 - `app.settings.mediaAnalysis {}` opens project audio preferences. Use
   `speech.install {"model":"whisper-small"}` to install or verify a local batch model.
-  The service and local model keys are `mediaAnalysis.provider` and `mediaAnalysis.whisperModel`.
+  Set `jarvis.provider` and `mediaAnalysis.provider` independently to `tinyasr` with
+  `prefs.set`. The `mediaAnalysis.whisperModel` key retains the selected Whisper variant.
   See [transcription commands](transcripts.md#commands) for clip and timeline options.
 - `jarvis.preview {"text":"delete clip 2 v1 then move clip 3 in its place"}`
   takes a phrase **without** the wake name and returns the local command ID and
@@ -625,7 +667,8 @@ below the silence and duplicate-take commands.
 - The `jarvis` object in `ui.inspect` includes `active`, `ready`, `feedback`,
   `speaking` and `awaitingChoice`. The latter covers effect and shake questions.
 - Widget IDs include `header.jarvis`, `settings.category.jarvis`,
-  `settings.jarvis.wakeName`, `settings.jarvis.provider`, `settings.jarvis.interpreter`,
+  `settings.jarvis.wakeName`, `settings.jarvis.provider`, `jarvis.provider.tinyasr`,
+  `speech.install`, `settings.jarvis.interpreter`,
   `jarvis.probe`, `jarvis.commandSearch`, `jarvis.confirm`, `jarvis.reject`, `settings.ok` and
   `settings.cancel`. Keep credentials out of automation transcripts.
 
@@ -636,7 +679,10 @@ and optional interpretation. `crates/engine/src/voice_edit.rs` validates and run
 The optional `FILMCRAFT_JARVIS_SPEECH_FIXTURES` test reads a JSON array with at least
 25 rows containing `spoken`, `transcript` and `expected`. The ignored offline recognition
 test uses an installed Whisper base model and `FILMCRAFT_JARVIS_PCM` pointing to mono
-16 kHz signed 16-bit little-endian PCM. Use synthetic or authorized audio.
+16 kHz signed 16-bit little-endian PCM. The ignored TinyASR `offline_stream` test reads
+`SMOTRI_TINYASR_MODELS` (the parent directory of `tinyasr/`) and `SMOTRI_TINYASR_PCM`
+(the same PCM format, up to 25 seconds). Give it one spoken command. It replays the
+recording twice to check drafts and final results across turns. Use synthetic or authorized audio.
 
 The ignored `jarvis_interpreter_live` test sends two synthetic text requests to one
 provider. Set `SMOTRI_TEST_INTERPRETER` to its setting value and supply the matching

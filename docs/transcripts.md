@@ -5,9 +5,11 @@ In/Out, extract or lift their frames, or turn the dialogue into captions.
 
 ## Getting started on desktop
 
-1. Open **Settings ▸ Media Analysis & Transcription** and choose a **Transcription service**.
-   To keep audio on this computer, choose **Local · Whisper**, select a **Local model** and
-   install it. For cloud recognition, enter the corresponding API key. Click **OK** to save.
+1. Open **Settings ▸ Media Analysis & Transcription ▸ Transcription service**. For Russian,
+   English or Ukrainian, choose **Local · TinyASR** and click **Install TinyASR** while
+   online. The 39.22 MB download includes speech and language detection. Skip installation
+   if you already installed TinyASR for Jarvis. Leave **Enable language auto-detection**
+   on or clear it and choose a **Default language**. Click **OK** to save.
 2. Open a sequence with audible dialogue. Click **Transcribe** in **Text ▸ Transcript** for the
    full mix, or use **Sequence ▸ Transcribe Sequence…** to choose a track, language and speaker
    labelling. You can monitor or cancel the background job in **Progress**.
@@ -20,23 +22,45 @@ transcripts to project media, so the text follows the clips wherever you use the
 
 ## Choosing a service
 
+New installations use TinyASR. Existing preferences keep their provider, including
+**Automatic**. Check this setting before transcribing private recordings.
+
 | Transcription service | What happens to the audio |
 |---|---|
-| Automatic · ElevenLabs or local (`auto`, default) | A configured ElevenLabs key selects Scribe v2 and sends the audio to ElevenLabs. Otherwise the selected local Whisper model runs on this computer. |
+| Local · TinyASR (`tinyasr`, default) | Recognizes Russian, English or Ukrainian offline after installation. No API key or audio upload is needed. |
+| Automatic · ElevenLabs or local (`auto`) | A configured ElevenLabs key selects Scribe v2 and sends the audio to ElevenLabs. Otherwise the selected local Whisper model runs on this computer. |
 | ElevenLabs · Scribe v2 (`eleven`) | Sends audio to ElevenLabs and requests individual word timestamps. Requires an ElevenLabs key. |
-| Local · Whisper (`local`) | Runs Tiny, Base or Small locally. Requires an installed model. No API key or audio upload is needed. |
+| Local · Whisper (`local`) | Runs a multilingual Whisper model on this computer. Choose Tiny, Base or Small under **Local model** and install it. No API key or audio upload is needed. |
 | OpenAI · Whisper 1 (`whisper`) | Sends audio to OpenAI using the legacy `whisper-1` API. Requires an OpenAI key and explicit selection. |
 
 The editor chooses one service when a job starts. A failure stops that job without switching
 providers. Cloud use may incur charges. The desktop app shares each provider's key across the
 features that use it, including Jarvis and Vertical Videos. Turn Jarvis off before changing
-keys. **Jarvis** has its own setting for microphone recognition. The batch setting also applies
-to duplicate takes, speech protection and the transcription step of Vertical Videos.
+keys. [Jarvis microphone recognition](jarvis.md#recognition-and-privacy) has its own
+provider. The batch setting also applies to duplicate takes, speech protection and the
+transcription step of Vertical Videos. In Vertical Videos, **Automatic** uses local
+Whisper when story selection runs locally or through Ollama. Choosing a cloud service
+explicitly still sends audio to that service. Cloud story selection can send transcript
+text even when speech recognition runs locally.
 
 OpenAI [plans to retire the hosted Whisper 1 endpoint on February 26, 2027](https://developers.openai.com/api/docs/guides/speech-to-text#timestamps).
 The local Whisper models run independently of that endpoint. GPT Live Transcribe is available
 for microphone commands. Its realtime transcript lacks the individual word timestamps needed
 for timeline edits. See the [OpenAI file transcription guide](https://developers.openai.com/api/docs/guides/speech-to-text).
+
+### Choosing a language
+
+TinyASR detects **one language per recording** from a sample of speech. Leading silence
+is skipped when enough speech is available. If the language is wrong, turn off automatic
+detection and choose Russian (`ru`), English (`en`) or Ukrainian (`uk`) in Settings.
+For example, if an English introduction precedes a Russian interview, transcribe the clips
+separately. Select the introduction and run `voice.transcribe {"scope":"clip","language":"en"}`.
+When the job finishes, select the interview and run `voice.transcribe {"scope":"clip","language":"ru"}`.
+Each job creates its own transcript sequence. A single mix receives one language for both sections.
+
+For another language, switch to **Local · Whisper** or a suitable cloud provider.
+TinyASR rejects an unsupported manual language. Switching providers preserves your
+Whisper model choice. **Whisper tiny** and **TinyASR** are separate downloads.
 
 ### Audio and speaker labels
 
@@ -44,8 +68,13 @@ The editor processes up to two hours of mono 16 kHz audio per recording. Each cl
 contains at most ten minutes of WAV audio. The editor looks for a quiet split near each boundary.
 During continuous speech it includes overlapping context and maps the returned words back to the
 recording's timebase. For a single Scribe request, speaker labelling uses Scribe's speaker IDs.
-For longer split recordings, OpenAI and local Whisper, the editor estimates speakers locally
+For all other services and split Scribe recordings, the editor estimates speakers locally
 across the recording. Review labels before renaming speakers.
+
+During [silence and duplicate-take review](jarvis.md#manual-cleanup-of-selected-clips),
+TinyASR supplies a second check for speech near proposed cuts. The editor combines it
+with signal levels and word times. Silence review uses this check only when **Protect
+words using transcription** is enabled. Preview cuts before applying them.
 
 When OpenAI Whisper 1 leaves a gap that sounds like speech, the editor can send the isolated
 passage to OpenAI again. It retries up to three passages of at most 30 seconds each. The total
@@ -91,10 +120,12 @@ and process **whole source media**, including audio outside timeline trims. With
 this sends the whole source audio. Use `voice.transcribe` with clip scope for just the edited
 portion.
 
-Recognition commands accept `language` (for example `ru`, `en` or `auto`), `diarize` and
+Recognition commands accept `language` (for example `ru`, `en`, `uk` or `auto`), `diarize` and
 `maxSpeakers` (1–32). Omitted options use the transcription preferences and the default speaker
 limit of six. An explicit catalogue `model`, such as `whisper-base`, selects local inference
-even when the current service is a cloud provider.
+even when the current service is a cloud provider. For example,
+`transcript.generate {"model":"tinyasr","language":"uk"}` uses installed TinyASR
+for Ukrainian source audio without changing your saved service.
 
 | Command | What it does |
 |---|---|
@@ -124,25 +155,33 @@ clips contribute no words.
 
 ## Local models and builds
 
-The desktop app enables the `whisper` feature by default. Local recognition runs on the CPU
-using [candle](https://github.com/huggingface/candle). The app downloads model files on request
-into `<data dir>/models/<id>/`. Each file is pinned to a revision of OpenAI's Hugging Face
-repositories. Desktop recognition checks file sizes and SHA-256 digests before loading a model.
-If verification fails, choose **Verify and repair** in the transcription settings.
+The desktop app enables the `whisper` feature by default. It includes both CPU recognizers.
+Whisper uses [candle](https://github.com/huggingface/candle). TinyASR uses its own Rust
+runtime. The app downloads files on request into `<data dir>/models/<id>/` from pinned
+revisions of the [TinyASR repository](https://github.com/dkaraush/tinyasr) on GitHub or
+OpenAI's Whisper repositories on Hugging Face. Desktop recognition checks file sizes
+and SHA-256 digests before loading. If verification fails, choose **Verify and repair**
+or the install button in Settings. Both actions reuse files that pass verification.
 
 | ID | Languages | Licence |
 |---|---|---|
+| `tinyasr` | Russian, English, Ukrainian | Apache-2.0 (TinyASR), MIT (Silero VAD) |
 | `whisper-tiny` | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
-| `whisper-base` (default local model) | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
+| `whisper-base` (default Whisper variant) | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
 | `whisper-small` | multilingual | MIT (OpenAI), HF conversion Apache-2.0 |
 
 The engine and CLI can be built without local recognition. The desktop host supplies
 `Session::speech_host`. Other hosts and tests can install a `Transcriber` in
 `Session::transcriber`. Without either recogniser or the `whisper` feature,
 `transcript.generate` and `sequence.transcribe` are disabled. `transcript.set` remains available.
-The engine's `speech-download` feature enables `transcript.downloadModel`.
-In `transcript.models`, `available` reports built-in Whisper support and `canTranscribe` reports
-whether the engine has a recognition path. Check credentials and local files separately.
+The engine's `speech-download` feature enables `transcript.downloadModel`. Pass
+`{"model":"tinyasr"}` to install TinyASR or `{}` to use the current local model.
+On desktop, `speech.install {"model":"tinyasr"}` starts the same download in the background.
+Installing a model leaves both provider settings unchanged.
+
+In `transcript.models`, inspect `provider` and `localModel` for the current batch choices.
+`available` reports built-in local recognition support and `canTranscribe` reports whether
+the engine has a recognition path. Check credentials and local files separately.
 
 ### Testing
 

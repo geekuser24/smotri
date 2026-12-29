@@ -45,8 +45,9 @@ impl Transcriber for Missing {
 impl filmcraft_engine::SpeechHost for Host {
     fn recognizer(&self, provider: &str, local_model: &str) -> Arc<dyn Transcriber> {
         let inner: Arc<dyn Transcriber> = match provider {
-            "auto" if crate::credentials::load(false).is_none() => Arc::new(local::Local(local_model.into())),
-            "local" => Arc::new(local::Local(local_model.into())),
+            "auto" if crate::credentials::load(false).is_none() => Arc::new(local::Local::new(local_model.into())),
+            "tinyasr" => Arc::new(local::Local::new(filmcraft_speech::models::TINYASR.into())),
+            "local" => Arc::new(local::Local::new(local_model.into())),
             "auto" | "eleven" => Arc::new(cloud::Service::Eleven),
             "whisper" => Arc::new(cloud::Service::OpenAi),
             _ => Arc::new(Missing),
@@ -58,6 +59,9 @@ impl filmcraft_engine::SpeechHost for Host {
 impl Transcriber for Recognizer {
     fn id(&self) -> String {
         self.inner.id()
+    }
+    fn speech_probabilities(&self, audio: &[f32], progress: ProgressFn) -> Result<Option<Vec<f32>>> {
+        self.inner.speech_probabilities(audio, progress)
     }
     fn transcribe(&self, audio: &[f32], opts: &Options, progress: ProgressFn) -> Result<Transcript> {
         if audio.is_empty() || audio.len() > MAX_AUDIO {
@@ -175,7 +179,9 @@ mod tests {
     #[test]
     fn explicit_choices_do_not_fall_back_to_another_service() {
         let host = Host::default();
-        for (choice, id) in [("local", "whisper-small"), ("eleven", "elevenlabs-scribe-v2"), ("whisper", "openai-whisper-1"), ("live", "unknown")] {
+        for (choice, id) in
+            [("tinyasr", "tinyasr"), ("local", "whisper-small"), ("eleven", "elevenlabs-scribe-v2"), ("whisper", "openai-whisper-1"), ("live", "unknown")]
+        {
             assert_eq!(host.recognizer(choice, "whisper-small").id(), id);
         }
     }

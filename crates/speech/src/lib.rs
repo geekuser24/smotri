@@ -3,9 +3,10 @@
 //! - [`Transcriber`]: the trait every speech recogniser implements. It takes mono 16 kHz samples
 //!   and returns a [`Transcript`] whose words carry media-time bounds (`Tick`s; one 16 kHz sample
 //!   is exactly 15 876 000 ticks).
-//! - [`models`]: the catalogue of downloadable Whisper models (source URL pinned to a revision,
+//! - [`models`]: the catalogue of downloadable TinyASR and Whisper models (source URL pinned to a revision,
 //!   SHA-256, size, licence), where they live in the per-user data directory, and (feature
 //!   `download`) the verified downloader. Weights are **never** bundled or committed.
+//! - [`tiny`] (feature `whisper`): local TinyASR with streaming, timed words and speech detection.
 //! - [`whisper`] (feature `whisper`): Whisper inference in pure Rust on candle, with timestamp
 //!   decoding, language detection and word-level timestamps from cross-attention alignment (DTW).
 //! - [`diarize`]: speaker labelling by clustering per-chunk MFCC statistics (classical, no model).
@@ -19,6 +20,8 @@
 pub mod diarize;
 pub mod mel;
 pub mod models;
+#[cfg(feature = "whisper")]
+pub mod tiny;
 pub mod vad;
 #[cfg(feature = "whisper")]
 pub mod whisper;
@@ -90,6 +93,10 @@ pub type ProgressFn<'a> = &'a mut dyn FnMut(f32, &str) -> bool;
 pub trait Transcriber: Send + Sync {
     /// Stable id of the model (`"whisper-base"`), stored in the transcript's `source`.
     fn id(&self) -> String;
+    /// Optional speech confidence for each 10 ms window, including a partial last one.
+    fn speech_probabilities(&self, _audio: &[f32], _progress: ProgressFn) -> Result<Option<Vec<f32>>, SpeechError> {
+        Ok(None)
+    }
     /// Transcribe mono 16 kHz `audio`. Word times are relative to the first sample.
     fn transcribe(&self, audio: &[f32], opts: &Options, progress: ProgressFn) -> Result<Transcript, SpeechError>;
 }
@@ -121,6 +128,10 @@ impl Transcriber for FixedTranscriber {
 /// Load the transcriber for catalogue model `id` from `models_dir` (feature `whisper`).
 pub fn load(models_dir: &std::path::Path, id: &str) -> Result<std::sync::Arc<dyn Transcriber>, SpeechError> {
     let m = models::find(id).ok_or_else(|| SpeechError::UnknownModel(id.into()))?;
+    #[cfg(feature = "whisper")]
+    if id == models::TINYASR {
+        return Ok(tiny::load_verified(models_dir)?);
+    }
     if !models::installed(models_dir, m) {
         return Err(SpeechError::NotInstalled(id.into()));
     }

@@ -1,11 +1,11 @@
 //! The speech model catalogue and the model store.
 //!
-//! Models are downloaded on first use, after the user confirms (the dialog shows the size, the
-//! source URL and the licence), into `<data dir>/models/<id>/`. They are never bundled with
-//! FilmCraft or committed to the repository. Every file is pinned to a Hugging Face revision of
-//! OpenAI's own repositories and checked against its SHA-256 before it is used.
+//! Models are downloaded explicitly in Settings into `<data dir>/models/<id>/`. They are never bundled with
+//! FilmCraft or committed to the repository. Every file is pinned to a revision of
+//! the publisher's repository and checked against its SHA-256 before it is used.
 //!
-//! Licence: OpenAI released the Whisper code and model weights under the MIT licence
+//! TinyASR code and weights are Apache-2.0. Silero VAD is MIT. See NOTICE.
+//! OpenAI released the Whisper code and model weights under the MIT licence
 //! (<https://github.com/openai/whisper/blob/main/LICENSE>); the safetensors conversions OpenAI
 //! publishes at `huggingface.co/openai/whisper-*` are labelled Apache-2.0. Both are permissive.
 
@@ -57,7 +57,35 @@ macro_rules! hf {
 
 const TOKENIZER_MULTI: &str = "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566";
 
+/// Shared on-disk id for microphone, timeline and source-media recognition.
+pub const TINYASR: &str = "tinyasr";
+macro_rules! telegram {
+    ($name:literal,$sha:literal,$size:literal) => {
+        ModelFile {
+            name: $name,
+            url: concat!("https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/", $name),
+            sha256: $sha,
+            size: $size,
+        }
+    };
+}
+
 static CATALOGUE: &[ModelInfo] = &[
+    ModelInfo {
+        id: TINYASR,
+        name: "TinyASR · RU / EN / UK",
+        multilingual: true,
+        description: "Local live speech and timed words in Russian, English and Ukrainian. Includes language and speech detection.",
+        license: "Apache-2.0 (TinyASR), MIT (Silero VAD)",
+        license_url: "https://github.com/dkaraush/tinyasr/blob/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/LICENSE",
+        author: "Telegram",
+        source: "https://github.com/dkaraush/tinyasr",
+        files: &[
+            telegram!("en-ru-uk.tzf.gz", "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53", 33400935),
+            telegram!("silero_vad.onnx.gz", "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13", 1936861),
+            telegram!("tinylid.bin.gz", "3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79", 3878012),
+        ],
+    },
     ModelInfo {
         id: "whisper-tiny",
         name: "Whisper tiny (multilingual)",
@@ -180,7 +208,7 @@ static CATALOGUE: &[ModelInfo] = &[
     },
 ];
 
-/// The default model.
+/// Default for the Whisper picker and for older installations using automatic selection.
 pub const DEFAULT_MODEL: &str = "whisper-base";
 
 pub fn catalogue() -> &'static [ModelInfo] {
@@ -332,10 +360,19 @@ mod tests {
     fn catalogue_is_pinned_and_checksummed() {
         assert!(find(DEFAULT_MODEL).is_some());
         for m in catalogue() {
-            assert!(m.size() > 100_000_000, "{}", m.id);
+            if m.id == TINYASR {
+                assert_eq!(m.size(), 39_215_808);
+            } else {
+                assert!(m.size() > 100_000_000, "{}", m.id);
+            }
             for f in m.files {
-                assert!(f.url.starts_with("https://huggingface.co/openai/whisper-"), "{}", f.url);
-                assert!(f.url.contains("/resolve/") && f.url.ends_with(f.name));
+                if m.id == TINYASR {
+                    assert!(f.url.starts_with("https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/"));
+                } else {
+                    assert!(f.url.starts_with("https://huggingface.co/openai/whisper-"), "{}", f.url);
+                    assert!(f.url.contains("/resolve/"));
+                }
+                assert!(f.url.ends_with(f.name));
                 assert_eq!(f.sha256.len(), 64);
                 assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
                 if f.name == "tokenizer.json" {

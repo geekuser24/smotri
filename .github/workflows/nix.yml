@@ -1,13 +1,12 @@
-# Evaluates the Nix flake (no build, about a minute): `nix build` / `nix develop` stop at evaluation
-# when Cargo.lock gains something nix/package.nix can't vendor, and nothing else would notice.
+# Check locked Git sources in every checkout. Evaluate Nix packaging where a flake is present.
 name: Nix
 
 on:
   push:
     branches: [main]
-    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", ".github/workflows/nix.yml"]
+    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", "crates/speech/Cargo.toml", ".github/workflows/nix.yml"]
   pull_request:
-    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", ".github/workflows/nix.yml"]
+    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", "crates/speech/Cargo.toml", ".github/workflows/nix.yml"]
   workflow_dispatch:
 
 permissions:
@@ -19,12 +18,19 @@ concurrency:
 
 jobs:
   git-sources:
-    name: Git dependencies come from storytold
+    name: Check Git sources and TinyASR pin
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # A cold Cargo metadata run fetches TinyASR's large Git history, including model files.
+    timeout-minutes: 60
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_NET_RETRY: "5"
+    outputs:
+      has-flake: ${{ steps.check.outputs.has-flake }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Git dependencies come from storytold
+      - name: Validate sources before fetching dependencies
+        id: check
         run: |
           set -euo pipefail
           test -f Cargo.lock || { echo "Cargo.lock is missing"; exit 1; }
@@ -42,20 +48,28 @@ jobs:
               if replaced or "patch" in config or "paths" in config:
                   print(f"{path} replaces, patches or overrides a source")
                   sys.exit(1)
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
+          tinyasr = f"git+https://github.com/dkaraush/tinyasr?rev={rev}#{rev}"
+          def allowed(package):
+              source = package.get("source", "")
+              if package["name"] == "tinyasr":
+                  return source == tinyasr
+              return not source.startswith("git+") or source.startswith("git+https://github.com/storytold/")
+
+          bad = sorted({(p["name"], p.get("source", "<path>")) for p in lock["package"] if not allowed(p)})
+          if bad:
+              print("Unexpected dependency sources:", *bad, sep="\n")
+              sys.exit(1)
           PY
           # Fails when Cargo.lock is out of date with the manifests.
           cargo metadata --locked --format-version 1 > /dev/null
-          python3 - <<'PY'
-          import sys, tomllib
-          lock = tomllib.load(open("Cargo.lock", "rb"))
-          bad = sorted({p["source"] for p in lock.get("package", [])
-                        if p.get("source", "").startswith("git+")
-                        and not p["source"].startswith("git+https://github.com/storytold/")})
-          if bad:
-              print("Git dependencies outside github.com/storytold:", *bad, sep="\n")
-              sys.exit(1)
-          PY
+          if [[ -f flake.nix ]]; then
+            echo 'has-flake=true' >> "$GITHUB_OUTPUT"
+          fi
 
   nix:
+    needs: git-sources
+    if: needs.git-sources.outputs.has-flake == 'true'
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/nix.yml@main

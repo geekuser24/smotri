@@ -120,53 +120,62 @@ impl Jarvis {
     }
 }
 
-mod monitor;
-pub(crate) use monitor::draw_feedback;
 mod dialogue;
+mod monitor;
 mod options;
 pub(crate) use options::{batch_settings, shared_interpreter_keys_ui};
 mod review;
 /// Resolve a phrase without microphone, cloud access or changes to the timeline.
 pub fn preview_command(phrase: &str) -> Option<serde_json::Value> {
-    if phrase.len() > 2048 {
+    if phrase.len() > 2048 || phrase.chars().count() > 512 || review::sensitive(phrase) {
         return None;
     }
-    parse(phrase).map(|i| serde_json::json!({"id":i.id,"params":i.params}))
+    let rest = wake("", phrase);
+    parse(rest.as_deref().unwrap_or(phrase)).map(|i| serde_json::json!({"id":i.id,"params":i.params}))
+}
+// A recognizer can punctuate the greeting and the name independently.
+// Preserve the raw command tail for the grammar's numeric and safety checks.
+fn after_word(text: &str) -> &str {
+    text.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '−' | '–' | '—'))
 }
 fn wake(name: &str, text: &str) -> Option<String> {
-    if name.is_empty() || matches!(normalize(name).as_str(), "джарвис" | "jarvis") {
-        return addressed(text);
-    }
     let wanted = normalize(name);
+    let default = name.is_empty() || matches!(wanted.as_str(), "джарвис" | "джарвіс" | "jarvis");
     let s = text.to_lowercase().replace('ё', "е");
-    let trim = |c: char| !c.is_alphanumeric() && c != '-' && c != '−';
-    let rest = s.trim_start_matches(trim);
-    for skip in [false, true] {
-        let mut tail = rest;
-        if skip {
-            let end = tail.find(|c: char| !c.is_alphanumeric())?;
-            if !matches!(tail.get(..end)?, "эй" | "hey" | "окей" | "okay") {
-                break;
+    let mut rest = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    for attempt in 0..2 {
+        let end = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+        let first = rest.get(..end)?;
+        let tail = after_word(rest.get(end..)?);
+        if default {
+            if matches!(first, "джарвис" | "джарвіс" | "джервис" | "жарвис" | "jarvis" | "jarves" | "джарвес" | "джарис" | "джавис" | "джарвиз")
+            {
+                return Some(tail.to_string());
             }
-            tail = tail.get(end..)?.trim_start_matches(trim);
-        }
-        let mut tokens = wanted.split_whitespace().peekable();
-        let mut matched = false;
-        while let Some(word) = tokens.next() {
-            let Some(after) = tail.strip_prefix(word) else { break };
-            if after.starts_with(char::is_alphanumeric) {
-                break;
+            // Accept initials only as the complete wake word at the start.
+            if let Some(after) = rest.strip_prefix("j.a.r.v.i.s")
+                && !after.starts_with(char::is_alphanumeric)
+            {
+                return Some(after_word(after).to_string());
             }
-            if tokens.peek().is_none() {
-                matched = true;
-                tail = after.trim_start_matches(trim);
-                break;
+        } else {
+            let mut cursor = rest;
+            let mut words = wanted.split_whitespace().peekable();
+            while let Some(word) = words.next() {
+                let Some(after) = cursor.strip_prefix(word) else { break };
+                if after.starts_with(char::is_alphanumeric) {
+                    break;
+                }
+                if words.peek().is_none() {
+                    return Some(after_word(after).to_string());
+                }
+                cursor = after.trim_start_matches(|c: char| !c.is_alphanumeric());
             }
-            tail = after.trim_start_matches(|c: char| !c.is_alphanumeric());
         }
-        if matched {
-            return Some(tail.to_string());
+        if attempt != 0 || !matches!(first, "hey" | "эй" | "окей" | "okay") {
+            break;
         }
+        rest = tail.trim_start_matches(|c: char| !c.is_alphanumeric());
     }
     None
 }
@@ -177,23 +186,22 @@ use grammar::{COMMANDS, command};
 use grammar::{Intent, parse};
 
 fn normalize(text: &str) -> String {
-    text.replace('%', " percent ")
-        .chars()
-        .take(512)
-        .flat_map(char::to_lowercase)
-        .map(|c| {
-            if c == 'ё' {
-                'е'
-            } else if c.is_alphanumeric() || c == '\'' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Drop quotation marks while keeping apostrophes inside words (don't,
+    // Ukrainian names). Splitting on punctuation avoids merging adjacent words.
+    let mut chars = text.chars().take(512).flat_map(char::to_lowercase).peekable();
+    let mut normalized = String::new();
+    let mut previous_letter = false;
+    while let Some(c) = chars.next() {
+        match c {
+            'ё' => normalized.push('е'),
+            '%' => normalized.push_str(" percent "),
+            '\'' | '’' | 'ʼ' if previous_letter && chars.peek().is_some_and(|c| c.is_alphabetic()) => normalized.push('\''),
+            c if c.is_alphanumeric() => normalized.push(c),
+            _ => normalized.push(' '),
+        }
+        previous_letter = c.is_alphabetic();
+    }
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 // One transcription typo in a long word, never fuzzy-match short commands like cut/copy.
 fn near_phrase(a: &str, b: &str) -> bool {
@@ -239,21 +247,6 @@ fn one_edit(a: &str, b: &str) -> bool {
         }
     }
     edits + a.len().saturating_sub(i) + b.len().saturating_sub(j) <= 1
-}
-fn addressed(text: &str) -> Option<String> {
-    let n = text.to_lowercase();
-    let mut rest = n.trim_start_matches(|c: char| !c.is_alphanumeric());
-    for attempt in 0..2 {
-        let end = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
-        let first = rest.get(..end)?;
-        let tail = rest.get(end..)?.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '−');
-        if attempt == 0 && matches!(first, "hey" | "эй" | "окей" | "okay") {
-            rest = tail;
-            continue;
-        }
-        return matches!(first, "джарвис" | "джервис" | "жарвис" | "jarvis" | "jarves" | "джарвес" | "джарис" | "джавис" | "джарвиз").then(|| tail.to_string());
-    }
-    None
 }
 fn final_command(j: &mut Jarvis, text: &str, at: Instant) -> Option<Intent> {
     j.unmatched = None;
@@ -329,6 +322,7 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     } else {
                         app.jarvis.feedback = format!("{} · {}", i18n::t("Listening"), options::name(&app.jarvis.config.wake_name));
                     }
+                    app.status(app.jarvis.feedback.clone());
                 }
                 Some(Event::SpeechFinished(result)) => {
                     app.jarvis.speaking = false;
@@ -662,11 +656,43 @@ mod tests {
         }
     }
     #[test]
+    fn punctuated_wake_and_action_match_the_unpunctuated_request() {
+        let mut j = Jarvis { active: true, ..Default::default() };
+        for (text, id) in [
+            ("«Джарвис!» — «Открой, окно… эффектов!»", "window.panel.effects"),
+            ("Джарвис. 'Добавь, субтитры'!", "transcript.createCaptions"),
+            ("Эй — Джарвис?! Удали… тишину.", "jarvis.cleanupSilence"),
+            ("Hey, J.A.R.V.I.S.! 'Stop, playback.'", "jarvis.pause"),
+            ("Jarvis: выдели второй клип. Затем, удали его.", "voice.plan"),
+            ("Jarvis, stop playback.", "jarvis.pause"),
+        ] {
+            assert_eq!(final_command(&mut j, text, Instant::now()).map(|i| i.id), Some(id), "{text}");
+            assert_eq!(preview_command(text).unwrap()["id"], id);
+        }
+        for text in [
+            "J.A.R.V.I.S.on, delete",
+            "Jarvis, don’t delete",
+            "Джарвис! ‘Не’ удали.",
+            "Джарвис, удали клип — 2",
+            "Jarvis… delete clip 2.5",
+            "Jarvis, delete clip -2",
+            "Jarvis, select clip 2 then do unknown stuff",
+        ] {
+            assert!(final_command(&mut j, text, Instant::now()).is_none(), "{text}");
+            assert!(preview_command(text).is_none(), "{text}");
+        }
+        j.config.wake_name = "Мой монтажёр".into();
+        assert_eq!(final_command(&mut j, "Эй! «Мой, монтажёр». 'Скопируй'!", Instant::now()).unwrap().id, "edit.copy");
+        assert!(final_command(&mut j, "Jarvis, delete.", Instant::now()).is_none());
+    }
+    #[test]
     fn wake_word_is_required_and_expires() {
         let mut j = Jarvis { active: true, ..Default::default() };
         let now = Instant::now();
         assert_eq!(final_command(&mut j, "удали", now).map(|c| c.id), None);
         assert_eq!(final_command(&mut j, "Jarvis, copy", now).map(|c| c.id), Some("edit.copy"));
+        assert_eq!(final_command(&mut j, "Джарвіс, скопируй", now).map(|c| c.id), Some("edit.copy"));
+        assert_eq!(final_command(&mut j, "Джарвісом скопируй", now).map(|c| c.id), None);
         assert_eq!(final_command(&mut j, "мы говорим про джарвис удали", now).map(|c| c.id), None);
         assert_eq!(final_command(&mut j, "Джарвис", now).map(|c| c.id), None);
         assert_eq!(final_command(&mut j, "удали со сдвигом", now).map(|c| c.id), Some("edit.rippleDelete"));

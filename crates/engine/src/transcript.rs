@@ -171,7 +171,7 @@ pub(crate) fn transcriber(s: &Session, p: &Value) -> Result<Arc<dyn Transcriber>
     // An explicit catalogue model always requests local inference.
     let model = match p.get("model") {
         Some(v) => v.as_str().ok_or_else(|| bad("transcript.generate", "model must be a local model id"))?,
-        None => &s.prefs.media_analysis.whisper_model,
+        None => s.prefs.media_analysis.local_model(),
     };
     if filmcraft_speech::models::find(model).is_none() {
         return Err(speech_err(SpeechError::UnknownModel(model.into())));
@@ -482,6 +482,9 @@ fn create_captions(s: &mut Session, p: &Value) -> Result<Value> {
     let format = str_p(p, "format").and_then(CaptionFormat::from_name).unwrap_or_default();
     let name = str_p(p, "name").unwrap_or("Transcript").to_string();
     let n = blocks.len();
+    if n == 0 {
+        return Err(bad(cmd, "the sequence has no transcript (Transcribe first)"));
+    }
     let tid = s.edit_sequence("Create Captions", |q, ctx, st| {
         let tid = TrackId(ctx.alloc());
         let mut t = CaptionTrack::new(tid, name, format);
@@ -499,8 +502,8 @@ fn models(s: &mut Session, _: &Value) -> Result<Value> {
         "available": filmcraft_speech::available(),
         "canTranscribe": can_transcribe(s).is_ok(),
         "provider": s.prefs.media_analysis.provider,
-        "localModel": s.prefs.media_analysis.whisper_model,
-        "default": filmcraft_speech::models::DEFAULT_MODEL,
+        "localModel": s.prefs.media_analysis.local_model(),
+        "default": s.prefs.media_analysis.local_model(),
         "dir": dir.as_ref().map(|d| d.to_string_lossy().to_string()),
         "models": filmcraft_speech::models::catalogue().iter().map(|m| json!({
             "id": m.id, "name": m.name, "multilingual": m.multilingual, "description": m.description,
@@ -512,8 +515,12 @@ fn models(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Download a catalogue model into `<data dir>/models` (feature `speech-download`). Hosts show
 /// the size, source and licence (`transcript.models`) and ask before running this.
-fn download_model(_: &mut Session, p: &Value) -> Result<Value> {
-    let id = str_p(p, "model").unwrap_or(filmcraft_speech::models::DEFAULT_MODEL);
+fn download_model(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = match p.get("model") {
+        Some(v) => v.as_str().ok_or_else(|| bad("transcript.downloadModel", "model must be a local model id"))?,
+        None if p.is_object() => s.prefs.media_analysis.local_model(),
+        None => return Err(bad("transcript.downloadModel", "expected parameters")),
+    };
     let m = filmcraft_speech::models::find(id).ok_or_else(|| speech_err(SpeechError::UnknownModel(id.into())))?;
     let dir = models_dir().ok_or_else(|| EngineError::Other("no data directory for speech models".into()))?;
     #[cfg(feature = "speech-download")]

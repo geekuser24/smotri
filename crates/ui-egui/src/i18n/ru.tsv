@@ -3844,6 +3844,16 @@
 	Exact phrases	Точные фразы
 	Save the current project before creating or replacing it.	Сохрани текущий проект перед созданием или заменой.
 	Automatic · ElevenLabs or local	Авто · ElevenLabs или локально
+	Local · TinyASR	Локально · TinyASR
+	Install TinyASR	Скачать TinyASR
+	TinyASR is installed	TinyASR установлен
+	One download for Jarvis and media transcription.	Одна загрузка для Джарвиса и расшифровки медиа.
+	TinyASR detects the language offline. Say commands in Russian or English. No API key required.	TinyASR определяет язык без интернета и API-ключа. Команды можно произносить на русском и английском.
+	TinyASR works offline without an API key. Detect Russian, English or Ukrainian automatically, or choose a language below.	TinyASR работает без интернета и API-ключа. Русский, английский и украинский определяются автоматически. Для ручного выбора языка отключите автоопределение ниже.
+	TinyASR cannot use this language. Select Russian, English or Ukrainian, or enable auto-detection.	TinyASR не поддерживает этот язык. Выберите русский, английский или украинский либо включите автоопределение.
+	Ukrainian	Украинский
+mediaAnalysis.defaultLanguage	English	Английский
+	{mb} MB	{mb} МБ
 	Local · Whisper base	Локально · Whisper base
 	ElevenLabs · Scribe v2 Realtime	ElevenLabs · Scribe v2 Realtime
 	OpenAI · GPT Live Transcribe	OpenAI · GPT Live Transcribe

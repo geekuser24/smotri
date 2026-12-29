@@ -1,16 +1,16 @@
 //! Jarvis' offline microphone backend. Keep the network confined to explicit
-//! installation; reuse the editor's verified Whisper cache for recognition.
+//! installation; reuse the editor's verified model cache for recognition.
 #[cfg(feature = "whisper")]
 use filmcraft_speech::{models, whisper::Whisper};
 
 #[cfg(feature = "whisper")]
 const MODEL: &str = "whisper-base";
 #[cfg(not(feature = "whisper"))]
-const UNAVAILABLE: &str = "This build does not include local Whisper voice control";
+const UNAVAILABLE: &str = "This build does not include local voice control";
 
 #[cfg(feature = "whisper")]
-fn cache() -> Result<std::path::PathBuf, String> {
-    filmcraft_engine::transcript::models_dir().ok_or_else(|| "No application data folder for Whisper".to_string())
+pub(super) fn cache() -> Result<std::path::PathBuf, String> {
+    filmcraft_engine::transcript::models_dir().ok_or_else(|| "No application data folder for speech models".to_string())
 }
 
 /// Fast UI hint only. The worker verifies every byte before inference.

@@ -523,7 +523,7 @@ fn graphics_text_uses_the_text_settings() {
 #[test]
 fn media_analysis_schema_exposes_only_supported_batch_choices() {
     let mut s = Session::default();
-    assert_eq!(s.prefs.media_analysis.provider, "auto");
+    assert_eq!(s.prefs.media_analysis.provider, "tinyasr");
     assert!(s.prefs.media_analysis.language_auto_detect);
     let schema = s.execute("prefs.schema", json!({"category":"mediaAnalysis"})).unwrap();
     let fields = schema["categories"][0]["fields"].as_array().unwrap();
@@ -538,8 +538,8 @@ fn media_analysis_schema_exposes_only_supported_batch_choices() {
     assert_eq!(keys, saved);
     let provider = fields.iter().find(|f| f["key"] == "mediaAnalysis.provider").unwrap();
     let choices = provider["kind"]["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(choices, ["auto", "eleven", "local", "whisper"]);
-    assert_eq!(provider["value"], "auto");
+    assert_eq!(choices, ["tinyasr", "auto", "eleven", "local", "whisper"]);
+    assert_eq!(provider["value"], "tinyasr");
     assert_eq!(provider["wired"], true);
     set(&mut s, "jarvis.provider", json!("live"));
     for service in choices {
@@ -557,7 +557,37 @@ fn media_analysis_schema_exposes_only_supported_batch_choices() {
     for (model, _) in models {
         assert!(settings::speech_model_size(model).is_some_and(|size| size > 0));
     }
+    assert!(settings::speech_model_size("tinyasr").is_some_and(|size| size > 0));
     assert_eq!(settings::speech_model_size("unknown"), None);
+}
+
+#[test]
+fn tinyasr_defaults_are_local_and_existing_speech_choices_survive() {
+    let dir = tmp_dir("tinyasr-settings");
+    let path = dir.join("preferences.json");
+    let mut prefs = Preferences::load(&path);
+    assert_eq!(prefs.jarvis.provider, "tinyasr");
+    assert_eq!(prefs.media_analysis.local_model(), "tinyasr");
+    assert!(prefs.media_analysis.language_auto_detect);
+    assert!(!prefs.jarvis.interpret);
+    prefs.set("mediaAnalysis.whisperModel", json!("whisper-small")).unwrap();
+    prefs.set("mediaAnalysis.languageAutoDetect", json!(false)).unwrap();
+    prefs.set("mediaAnalysis.defaultLanguage", json!("uk")).unwrap();
+    prefs.save(&path).unwrap();
+    assert_eq!(Preferences::load(&path), prefs);
+    for &(mic, _) in settings::VOICE_PROVIDERS {
+        prefs.set("jarvis.provider", json!(mic)).unwrap();
+        assert_eq!(prefs.media_analysis.local_model(), "tinyasr");
+        assert_eq!(Preferences::from_value(prefs.to_value()), prefs);
+    }
+    prefs.set("mediaAnalysis.provider", json!("local")).unwrap();
+    assert_eq!(prefs.media_analysis.local_model(), "whisper-small");
+    for old in [json!({"version": 1}), json!({"jarvis":{"enabled":false},"mediaAnalysis":{"whisperModel":"whisper-tiny"}})] {
+        let restored = Preferences::from_value(old);
+        assert_eq!(restored.jarvis.provider, "auto");
+        assert_eq!(restored.media_analysis.provider, "auto");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -571,7 +601,7 @@ fn media_analysis_migration_preserves_manual_languages_and_new_provider_choices(
         (json!({"defaultLanguage":"ru","languageAutoDetect":true}), "auto", "ru", true),
         (json!({"provider":"local","defaultLanguage":"en","autoTranscribe":false,"languageAutoDetect":false}), "local", "en", false),
         (json!({"provider":"whisper","defaultLanguage":"ru","languageAutoDetect":"no"}), "whisper", "ru", true),
-        (json!({"provider":"unsupported","defaultLanguage":"xx","futureField":true}), "auto", "en", true),
+        (json!({"provider":"unsupported","defaultLanguage":"xx","futureField":true}), "tinyasr", "en", true),
     ] {
         let prefs = Preferences::from_value(json!({"version":2,"mediaAnalysis":media,"general":{"showToolTips":false}}));
         let ma = &prefs.media_analysis;
@@ -585,6 +615,7 @@ fn media_analysis_migration_preserves_manual_languages_and_new_provider_choices(
 #[test]
 fn language_preference_survives_detection_and_command_overrides() {
     let mut s = Session::default();
+    set(&mut s, "mediaAnalysis.provider", json!("local"));
     let language = |s: &Session, params: Value| crate::transcript::options(s, &params, "transcript.generate").unwrap().language;
     set(&mut s, "mediaAnalysis.defaultLanguage", json!("ru"));
     assert_eq!(language(&s, json!({})), None);

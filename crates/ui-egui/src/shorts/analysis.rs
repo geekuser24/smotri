@@ -153,7 +153,8 @@ fn speech(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut State, action: &mut Actio
                     "Transcription sends audio to this provider. Charges may apply.",
                 ));
             } else {
-                ui.label(format!("{}  ·  {}", l("На компьютере", "On device"), prefs.whisper_model));
+                let model = if prefs.provider == "tinyasr" { "TinyASR" } else { prefs.local_model() };
+                ui.label(format!("{}  ·  {}", l("На компьютере", "On device"), model));
             }
         }
         ui.horizontal_wrapped(|ui| {

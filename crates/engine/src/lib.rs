@@ -566,7 +566,7 @@ impl Default for Session {
 impl Session {
     pub fn batch_transcriber(&self) -> Option<Arc<dyn filmcraft_speech::Transcriber>> {
         let prefs = &self.prefs.media_analysis;
-        self.transcriber.clone().or_else(|| self.speech_host.as_ref().map(|host| host.recognizer(&prefs.provider, &prefs.whisper_model)))
+        self.transcriber.clone().or_else(|| self.speech_host.as_ref().map(|host| host.recognizer(&prefs.provider, prefs.local_model())))
     }
 
     pub fn new(services: Arc<dyn Services>) -> Self {

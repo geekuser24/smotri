@@ -486,6 +486,15 @@ fn number(app: &mut FilmcraftApp, ui: &mut Ui, key: &str, value: f64, range: (f6
     (r.changed() && x != value).then_some(x)
 }
 
+fn tinyasr_language_supported(code: &str) -> bool {
+    matches!(code, "ru" | "en" | "uk")
+}
+
+fn invalid_tinyasr_language(values: &Value) -> bool {
+    let media = &values["mediaAnalysis"];
+    media["provider"] == "tinyasr" && media["languageAutoDetect"] == false && !media["defaultLanguage"].as_str().is_some_and(tinyasr_language_supported)
+}
+
 fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Field) {
     let enabled = f.enabled_by.is_none_or(|k| get(&d.values, k).as_bool().unwrap_or(true));
     let cur = get(&d.values, f.key).clone();
@@ -532,7 +541,11 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
                 }
                 Kind::Choice(opts) => {
                     field_label(ui, f.label);
-                    if let Some(v) = combo(app, ui, f.key, &choice_text(&cur), &static_opts(opts), 300.0) {
+                    let mut choices = static_opts(opts);
+                    if f.key == "mediaAnalysis.defaultLanguage" && d.values["mediaAnalysis"]["provider"] == "tinyasr" {
+                        choices.retain(|(code, _)| tinyasr_language_supported(code));
+                    }
+                    if let Some(v) = combo(app, ui, f.key, &choice_text(&cur), &choices, 300.0) {
                         let x = if cur.is_number() { v.parse::<u64>().map(Value::from).unwrap_or(json!(v)) } else { json!(v) };
                         put(&mut d.values, f.key, x);
                     }
@@ -869,10 +882,21 @@ fn rows(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, list: &[Row]
         match r {
             Row::Field(f) if APPEARANCE_KEYS.contains(&f.key) => continue,
             Row::Field(f) if f.key == "plugins.audioFolders" => continue,
-            Row::Field(f) if f.key == "mediaAnalysis.whisperModel" && matches!(d.values["mediaAnalysis"]["provider"].as_str(), Some("whisper" | "eleven")) => {
+            Row::Field(f) if f.key == "mediaAnalysis.whisperModel" && !matches!(d.values["mediaAnalysis"]["provider"].as_str(), Some("auto" | "local")) => {
                 continue;
             }
-            Row::Field(f) if f.key == "mediaAnalysis.defaultLanguage" && d.values["mediaAnalysis"]["languageAutoDetect"] == true => continue,
+            Row::Field(f) if f.key == "mediaAnalysis.defaultLanguage" => {
+                if d.values["mediaAnalysis"]["languageAutoDetect"] == true {
+                    continue;
+                }
+                draw_field(app, ui, d, f);
+                if invalid_tinyasr_language(&d.values) {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        tl!("TinyASR cannot use this language. Select Russian, English or Ukrainian, or enable auto-detection."),
+                    );
+                }
+            }
             Row::Field(f) => draw_field(app, ui, d, f),
             Row::Group(title, inner) => group(ui, &t, title, |ui| rows(app, ui, d, inner)),
             Row::Note(text) => note(ui, &t, text),
@@ -1025,6 +1049,15 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
         });
         ui.add_space(14.0);
     });
+    if apply && invalid_tinyasr_language(&d.values) {
+        let saved = &app.session.prefs.media_analysis;
+        // An unsupported manual language may be left over from a different provider.
+        // Keep it intact and let the user choose instead of silently substituting English.
+        if saved.provider != "tinyasr" || saved.language_auto_detect || d.values["mediaAnalysis"]["defaultLanguage"] != saved.default_language {
+            apply = false;
+            d.page = "mediaAnalysis".into();
+        }
+    }
     if apply && filmcraft_engine::settings::validate("jarvis.wakeName", &d.values["jarvis"]["wakeName"]).is_err() {
         apply = false;
         d.message = tl!("Use a name of up to four words and 32 characters").into();
@@ -1073,7 +1106,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
 
 pub(crate) fn speech_label(app: &FilmcraftApp) -> String {
     let p = &app.session.prefs.media_analysis;
-    let local = match p.whisper_model.as_str() {
+    let local = match p.local_model() {
+        "tinyasr" => "TinyASR",
         "whisper-tiny" => "Whisper tiny",
         "whisper-small" => "Whisper small",
         _ => "Whisper base",
@@ -1091,6 +1125,26 @@ pub(crate) fn speech_label(app: &FilmcraftApp) -> String {
 mod tests {
     use super::*;
     use crate::theme::ThemeKind;
+
+    #[test]
+    fn tinyasr_manual_language_and_provider_switch() {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        let mut draft = app.session.prefs.to_value();
+        assert!(speech_label(&app).starts_with("TinyASR · "));
+        draft["mediaAnalysis"]["defaultLanguage"] = json!("fr");
+        assert!(!invalid_tinyasr_language(&draft));
+        draft["mediaAnalysis"]["languageAutoDetect"] = json!(false);
+        assert!(invalid_tinyasr_language(&draft));
+        draft["mediaAnalysis"]["provider"] = json!("local");
+        assert!(!invalid_tinyasr_language(&draft));
+        app.session.prefs = filmcraft_engine::autosave::Preferences::from_value(draft.clone());
+        assert_eq!(speech_label(&app), "Whisper base · fr");
+        draft["mediaAnalysis"]["provider"] = json!("tinyasr");
+        for code in ["ru", "en", "uk"] {
+            draft["mediaAnalysis"]["defaultLanguage"] = json!(code);
+            assert!(!invalid_tinyasr_language(&draft));
+        }
+    }
 
     #[test]
     fn favorite_theme_star_and_shortcut_select_explicit_family() {

@@ -3,6 +3,8 @@ mod audio;
 mod cloud;
 mod interpret;
 mod local;
+#[cfg(feature = "whisper")]
+mod tiny;
 use base64::Engine as _;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use filmcraft_ui_egui::jarvis::{Event, VoiceHost};
@@ -63,7 +65,7 @@ impl VoiceHost for NativeVoice {
         local::installed(id)
     }
     fn install(&mut self, id: &str) -> Result<(), String> {
-        let model = filmcraft_speech::models::find(id).ok_or("Unknown Whisper model")?.id;
+        let model = filmcraft_speech::models::find(id).ok_or("Unknown speech model")?.id;
         if self.install.is_some() {
             return Err("Download in progress".into());
         }
@@ -138,6 +140,12 @@ impl VoiceHost for NativeVoice {
             "eleven" => return Err("Set the ElevenLabs API key in Settings → Jarvis".into()),
             "local" if local::installed("whisper-base") => String::new(),
             "local" => return Err("Install Whisper base in Settings → Jarvis".into()),
+            #[cfg(feature = "whisper")]
+            "tinyasr" if local::installed("tinyasr") => String::new(),
+            #[cfg(feature = "whisper")]
+            "tinyasr" => return Err("Install TinyASR in Settings → Jarvis".into()),
+            #[cfg(not(feature = "whisper"))]
+            "tinyasr" => return Err("This build does not include TinyASR".into()),
             "live" | "gpt" | "whisper" => crate::credentials::load(true).ok_or("Set the OpenAI API key in Settings → Jarvis")?,
             _ => return Err("Unknown speech provider".into()),
         };
@@ -149,11 +157,18 @@ impl VoiceHost for NativeVoice {
         let socket = self.socket.clone();
         let preview = self.preview.clone();
 
+        // The interface language is thread-local. Preserve it as a hint for short utterances.
+        #[cfg(feature = "whisper")]
+        let language = filmcraft_ui_egui::i18n::current();
         let (tx, rx) = mpsc::sync_channel(16);
         std::thread::Builder::new()
-            .name("Jarvis Scribe".into())
+            .name("Jarvis speech".into())
             .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&provider, &wake_name, key, &stop, &socket, &tx, &preview)));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(feature = "whisper")]
+                    filmcraft_ui_egui::i18n::set_current(language);
+                    run(&provider, &wake_name, key, &stop, &socket, &tx, &preview)
+                }));
                 if !stop.load(Ordering::Acquire) {
                     let error = match outcome {
                         Ok(Err(e)) => e,
@@ -345,6 +360,12 @@ fn run(
     let rate = supported.sample_rate().0;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
+    if provider == "tinyasr" {
+        #[cfg(feature = "whisper")]
+        return tiny::listen(&device, &config, format, stop, events, wake_name, preview);
+        #[cfg(not(feature = "whisper"))]
+        return Err("This build does not include TinyASR".into());
+    }
     let _ = rustls_rustcrypto::provider().install_default();
     if !matches!(provider, "live" | "eleven") {
         return audio::phrases(&device, &config, format, stop, events, audio::Source { provider, key: &key, wake_name }, preview);

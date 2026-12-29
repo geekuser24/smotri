@@ -29,11 +29,18 @@ pub const PREFS_VERSION: u32 = 2;
 
 // ------------------------------------------------------------------ category values
 
-pub const TRANSCRIPTION_PROVIDERS: &[(&str, &str)] =
-    &[("auto", "Automatic · ElevenLabs or local"), ("eleven", "ElevenLabs · Scribe v2"), ("local", "Local · Whisper"), ("whisper", "OpenAI · Whisper 1")];
+const TINYASR: (&str, &str) = ("tinyasr", "Local · TinyASR");
+pub const TRANSCRIPTION_PROVIDERS: &[(&str, &str)] = &[
+    TINYASR,
+    ("auto", "Automatic · ElevenLabs or local"),
+    ("eleven", "ElevenLabs · Scribe v2"),
+    ("local", "Local · Whisper"),
+    ("whisper", "OpenAI · Whisper 1"),
+];
 
 pub const INTERPRETERS: &[(&str, &str)] = &[("openai", "OpenAI"), ("gemini", "Google Gemini"), ("grok", "xAI · Grok")];
 pub const VOICE_PROVIDERS: &[(&str, &str)] = &[
+    TINYASR,
     ("auto", "Automatic · ElevenLabs or local"),
     ("eleven", "ElevenLabs · Scribe v2 Realtime"),
     ("local", "Local · Whisper base"),
@@ -55,7 +62,7 @@ pub struct JarvisPrefs {
 }
 impl Default for JarvisPrefs {
     fn default() -> Self {
-        Self { enabled: true, provider: "auto".into(), wake_name: String::new(), verify_chains: false, interpret: false, interpreter: "openai".into() }
+        Self { enabled: true, provider: TINYASR.0.into(), wake_name: String::new(), verify_chains: false, interpret: false, interpreter: "openai".into() }
     }
 }
 
@@ -714,14 +721,21 @@ pub struct MediaAnalysisPrefs {
     pub language_auto_detect: bool,
     /// "Default language" (ISO 639-1).
     pub default_language: String,
-    /// Speech model (`transcript.models`).
+    /// Remember the Whisper choice even when a different service is selected.
     pub whisper_model: String,
+}
+
+impl MediaAnalysisPrefs {
+    /// Catalogue id for local inference. Legacy auto mode still uses the user's Whisper selection.
+    pub fn local_model(&self) -> &str {
+        if self.provider == TINYASR.0 { TINYASR.0 } else { &self.whisper_model }
+    }
 }
 
 impl Default for MediaAnalysisPrefs {
     fn default() -> Self {
         Self {
-            provider: "auto".into(),
+            provider: TINYASR.0.into(),
             cache_results: "mediaCache".into(),
             analyze_imported_media: true,
             auto_transcribe: false,
@@ -1044,6 +1058,7 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("ko", "Korean"),
     ("zh", "Chinese"),
     ("ru", "Russian"),
+    ("uk", "Ukrainian"),
     ("hi", "Hindi"),
 ];
 const MODELS: &[(&str, &str)] =
@@ -1670,7 +1685,13 @@ pub fn migrate(v: &mut Value) {
             // Keep that choice unless automatic detection was explicitly on.
             media.entry("languageAutoDetect").or_insert(json!(false));
         }
-        media.insert("provider".into(), json!(MediaAnalysisPrefs::default().provider));
+    }
+    // A missing field in an existing file used to mean auto. Only new installations
+    // and an explicit preferences reset should switch to the new offline default.
+    for category in ["jarvis", "mediaAnalysis"] {
+        if let Some(group) = m.entry(category).or_insert_with(|| json!({})).as_object_mut() {
+            group.entry("provider").or_insert_with(|| json!("auto"));
+        }
     }
     let ver = m.get("version").and_then(Value::as_u64).unwrap_or(1);
     if ver < 2 {

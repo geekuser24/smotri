@@ -197,9 +197,9 @@ pub(super) fn ask_shake(app: &mut FilmcraftApp, intent: &Intent) -> Result<serde
     app.jarvis.feedback = prompt.into();
     app.jarvis.armed = None;
     let question = if russian { "Какую тряску добавить?" } else { "Which shake would you like?" };
-    if matches!(app.jarvis.config.provider.as_str(), "local" | "live" | "gpt" | "whisper")
-        || app.jarvis.config.provider == "auto" && app.jarvis.host.as_ref().is_some_and(|h| !h.has_key())
-    {
+    // Spoken replies use ElevenLabs. A saved key alone does not opt a local recognizer into that service.
+    let eleven = app.jarvis.config.provider == "eleven" || app.jarvis.config.provider == "auto" && app.jarvis.host.as_ref().is_some_and(|h| h.has_key());
+    if !eleven {
         return Ok(serde_json::Value::Null);
     }
     let spoken = app.jarvis.host.as_mut().ok_or_else(|| "Speech replies require the desktop app".to_string()).and_then(|h| h.speak(question));
@@ -301,11 +301,26 @@ mod tests {
     }
 
     #[test]
+    fn tinyasr_keeps_questions_on_screen_with_a_saved_cloud_key() {
+        let mut session = filmcraft_engine::Session::default();
+        session.execute("file.openDemoProject", json!({})).unwrap();
+        let mut app = FilmcraftApp::new(session);
+        app.jarvis.host = Some(Box::new(DialogueHost(Default::default())));
+        app.jarvis.toggle(&app.session.prefs.jarvis);
+        assert_eq!(app.jarvis.config.provider, "tinyasr");
+        ask_shake(&mut app, &Intent { id: "jarvis.askShake", params: json!({}) }).unwrap();
+        assert!(app.jarvis.awaiting_choice());
+        assert!(!app.jarvis.speaking);
+    }
+
+    #[test]
     fn barge_in_ignores_echo_and_applies_reply_before_speech_finishes() {
         for answer in ["E1", "Какую тряску добавить? Давай второй", "Which shake would you like? three"] {
             let mut session = filmcraft_engine::Session::default();
             session.execute("file.openDemoProject", json!({})).unwrap();
+            session.prefs.jarvis.provider = "auto".into();
             let mut app = FilmcraftApp::new(session);
+            app.jarvis.config = app.session.prefs.jarvis.clone();
             let before = app.session.project.clone();
             app.jarvis.active = true;
             app.jarvis.ready = true;
@@ -333,7 +348,9 @@ mod tests {
         for answer in ["E1", "давай второй", "с рук"] {
             let mut session = filmcraft_engine::Session::default();
             session.execute("file.openDemoProject", json!({})).unwrap();
+            session.prefs.jarvis.provider = "eleven".into();
             let mut app = FilmcraftApp::new(session);
+            app.jarvis.config = app.session.prefs.jarvis.clone();
             let before = app.session.project.clone();
             app.jarvis.active = true;
             app.jarvis.host = Some(Box::new(DialogueHost(std::collections::VecDeque::from([

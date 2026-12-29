@@ -220,7 +220,7 @@ impl Input {
         let (tr, kind) = if let Some(cached) = prior {
             cached
         } else if recognize && levels.iter().any(|x| *x > 0.00005) {
-            let t = self.transcriber.as_ref().ok_or_else(|| err("Install Whisper in Settings, use SRT or select visual analysis"))?;
+            let t = self.transcriber.as_ref().ok_or_else(|| err("Install a speech model in Settings, use SRT or select visual analysis"))?;
             let mut tr = t
                 .transcribe(&audio, &self.options, &mut |f, status| {
                     prog.done.store(22 + if f.is_finite() { (f.clamp(0., 1.) * 40.) as u64 } else { 0 }, Ordering::Relaxed);
@@ -290,7 +290,7 @@ pub(super) fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let provider_id =
         if s.speech_host.is_some() && s.transcriber.is_none() { transcriber.as_ref().map_or_else(String::new, |t| t.id()) } else { ma.provider.clone() };
-    let recognition = (provider_id, ma.whisper_model.clone(), options.language.clone());
+    let recognition = (provider_id, ma.local_model().to_owned(), options.language.clone());
     let cached = s
         .shorts
         .as_ref()

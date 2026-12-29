@@ -256,6 +256,11 @@ fn host_uses_selected_provider_unless_a_local_model_is_explicit() {
     let report = s.execute("transcript.models", json!({})).unwrap();
     assert_eq!(report["provider"], "eleven");
     assert_eq!(report["canTranscribe"], true);
+    assert_eq!(crate::transcript::transcriber(&s, &json!({"model":"tinyasr"})).unwrap().id(), "local/tinyasr");
+    s.prefs.media_analysis.provider = "tinyasr".into();
+    assert_eq!(s.execute("transcript.models", json!({})).unwrap()["default"], "tinyasr");
+    assert_eq!(crate::transcript::transcriber(&s, &json!({})).unwrap().id(), "tinyasr/tinyasr");
+    s.prefs.media_analysis.provider = "eleven".into();
     assert_eq!(crate::transcript::transcriber(&s, &json!({})).unwrap().id(), "eleven/whisper-base");
     assert_eq!(crate::transcript::transcriber(&s, &json!({"model":"whisper-tiny"})).unwrap().id(), "local/whisper-tiny");
     assert!(crate::transcript::transcriber(&s, &json!({"model":"unknown"})).is_err());

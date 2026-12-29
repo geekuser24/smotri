@@ -756,7 +756,11 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 if let Some(provider) = d.info["provider"].as_str() {
                     ui.small(provider);
                 }
-                let langs = pairs(&["auto", "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "nl", "ru", "hi"]);
+                let langs = if d.info["provider"] == "tinyasr" {
+                    pairs(&["auto", "ru", "en", "uk"])
+                } else {
+                    pairs(&["auto", "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "nl", "ru", "uk", "hi"])
+                };
                 combo(ui, &mut elems, "transcribe.language", tl!("Language:"), &mut p["language"], &langs);
                 let mut tracks: Vec<(String, String)> = vec![("mix".into(), tl!("Mix").into())];
                 tracks.extend(

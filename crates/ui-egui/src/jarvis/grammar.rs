@@ -224,7 +224,22 @@ pub(super) const COMMANDS: &[(&str, &[&str])] = &[
     ("window.workspace.reset", &["сбрось расположение панелей", "reset workspace"]),
     ("window.panel.timeline", &["покажи таймлайн", "show timeline"]),
     ("window.panel.project", &["покажи проект", "show project"]),
-    ("window.panel.effects", &["покажи эффекты", "show effects"]),
+    (
+        "window.panel.effects",
+        &["покажи эффекты", "открой окно эффектов", "открой эффекты", "покажи панель эффектов", "show effects", "open effects panel", "open effects window"],
+    ),
+    (
+        "transcript.createCaptions",
+        &[
+            "добавь субтитры",
+            "создай субтитры",
+            "создай субтитры из расшифровки",
+            "сделай субтитры",
+            "add captions",
+            "add subtitles",
+            "create captions from transcript",
+        ],
+    ),
     ("window.panel.effectControls", &["покажи настройки эффектов", "show effect controls"]),
     ("window.panel.source", &["покажи источник", "show source"]),
     ("window.panel.program", &["покажи программу", "show program"]),
@@ -426,6 +441,14 @@ fn numeric(s: &str) -> Option<Intent> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spoken_captions_and_effect_window() {
+        for phrase in ["Добавь субтитры.", "Создай субтитры из расшифровки", "add subtitles"] {
+            assert_eq!(super::command(phrase), Some("transcript.createCaptions"));
+        }
+        assert_eq!(super::command("Открой окно эффектов."), Some("window.panel.effects"));
+        assert!(super::command("не добавь субтитры").is_none());
+    }
     use super::*;
     use crate::menus;
     #[test]

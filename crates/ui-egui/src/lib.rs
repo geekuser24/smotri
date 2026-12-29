@@ -1996,14 +1996,16 @@ impl FilmcraftApp {
         self.pending_timeline_drop = None;
         panels::dialogs::show(self, &ctx);
         self.frames.finish_multicam_frame();
-        jarvis::draw_feedback(self, ui, body);
         if !self.ui.show_status_bar {
             // no bar to draw the job in, but a finished preview render still plays
             self.watch_jobs(ui.ctx());
             return;
         }
-        // Status / hint bar
         let sb = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - status_h), full.max);
+        self.status_bar(ui, sb, &t);
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui, sb: egui::Rect, t: &Tokens) {
         ui.painter().rect_filled(sb, 0.0, t.header_bg);
         let now = ui.input(|i| i.time);
         if self.ui.status != self.status_seen.0 {
@@ -2015,13 +2017,25 @@ impl FilmcraftApp {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
             }
         }
-        let hint = if !self.ui.status.is_empty() { self.ui.status.clone() } else { self.hint_text() };
-        ui.painter().text(egui::pos2(sb.min.x + 10.0, sb.center().y), egui::Align2::LEFT_CENTER, hint, Tokens::ui(11.0), t.text_dim);
         let resp = ui.interact(sb, egui::Id::new("status-bar"), egui::Sense::click());
         if resp.clicked() {
             self.ui.status.clear();
+            self.jarvis.dismiss_status();
         }
-        self.job_status(ui, sb, &t);
+        let right = self.job_status(ui, sb, t);
+        let strip = egui::Rect::from_min_max(sb.min + egui::vec2(10., 0.), egui::pos2(right - 10., sb.bottom()));
+        if strip.is_positive() {
+            let p = ui.painter().with_clip_rect(strip);
+            if let Some(line) = self.jarvis.status_line() {
+                let galley = p.layout_no_wrap(line, Tokens::ui(11.), t.text);
+                // Scroll long dictation left to keep the newest words in view.
+                let x = strip.left().min(strip.right() - galley.size().x);
+                p.galley(egui::pos2(x, strip.center().y - galley.size().y / 2.), galley, t.text);
+            } else {
+                let hint = if !self.ui.status.is_empty() { self.ui.status.clone() } else { self.hint_text() };
+                p.text(strip.left_center(), egui::Align2::LEFT_CENTER, hint, Tokens::ui(11.0), t.text_dim);
+            }
+        }
     }
 
     /// The running job (export / render previews), if any; plays the rendered range when a preview
@@ -2051,10 +2065,10 @@ impl FilmcraftApp {
     }
 
     /// Right side of the status bar: the running job (export / render previews) with a progress
-    /// bar and a cancel button.
-    fn job_status(&mut self, ui: &mut egui::Ui, sb: egui::Rect, t: &Tokens) {
+    /// bar and a cancel button. Returns the right edge available to the status text.
+    fn job_status(&mut self, ui: &mut egui::Ui, sb: egui::Rect, t: &Tokens) -> f32 {
         use std::sync::atomic::Ordering;
-        let Some(job) = self.watch_jobs(ui.ctx()) else { return };
+        let Some(job) = self.watch_jobs(ui.ctx()) else { return sb.right() };
         let f = job.progress.fraction().clamp(0.0, 1.0);
         let left = job.progress.eta().map(panels::left_text).unwrap_or_default();
         let cancel = egui::Rect::from_center_size(egui::pos2(sb.max.x - 14.0, sb.center().y), egui::vec2(14.0, 14.0));
@@ -2063,7 +2077,7 @@ impl FilmcraftApp {
         p.rect_filled(bar, 3.0, t.separator);
         p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * f, bar.height())), 3.0, t.accent);
         let verb = if job.label.starts_with("Rendering") { crate::i18n::t(&job.label).to_string() } else { tl!("Exporting").to_string() };
-        p.text(
+        let label = p.text(
             egui::pos2(bar.min.x - 8.0, sb.center().y),
             egui::Align2::RIGHT_CENTER,
             format!("{verb}… {:.0}%{left}", f * 100.0),
@@ -2081,6 +2095,7 @@ impl FilmcraftApp {
             job.progress.cancel.store(true, Ordering::Relaxed);
             self.watched_render = None;
         }
+        label.left()
     }
 
     /// Contextual hint for the status bar (Premiere shows tool/gesture hints here).
