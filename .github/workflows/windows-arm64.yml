@@ -31,4 +31,4 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/windows-arm64.yml@main
     with:
       app-name: filmcraft
-      app-dir: FilmCraft
+      app-dir: Smotri

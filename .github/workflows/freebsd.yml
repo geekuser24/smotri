@@ -35,3 +35,4 @@ jobs:
       craft-fonts-ref: bfcbf714e45a3ea8e98f88ab2b7971372a576414
       skip-tests: true
       run-package-check: true
+      runtime-packages: alsa-lib
