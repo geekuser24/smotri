@@ -139,6 +139,27 @@ fn caption_commands_need_tracks_and_navigate() {
 }
 
 #[test]
+fn caption_y_offset_roundtrips_in_sequence_pixels_and_is_undoable() {
+    let mut s = demo();
+    s.execute("captions.newTrack", json!({})).unwrap();
+    let before = s.project.clone();
+    let height = s.active_sequence().unwrap().settings.height;
+    for bad in [json!(-1.5), json!(i32::MIN), json!(u64::MAX), json!(height + 1), json!("300")] {
+        assert!(s.execute("captions.setStyle", json!({"track":"C1","offsetY":bad})).is_err());
+        assert_eq!(s.project, before);
+    }
+    s.execute("captions.setStyle", json!({"track":"C1","anchor":"middle","offsetY":-53})).unwrap();
+    let listed = s.execute("captions.list", json!({})).unwrap();
+    assert_eq!(listed["tracks"][0]["style"]["offsetY"], -53);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project, before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().caption_tracks[0].style.offset_y_pixels(height), -53);
+    s.execute("captions.setStyle", json!({"track":"C1","reset":true})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().caption_tracks[0].style.offset_y_pixels(height), 0);
+}
+
+#[test]
 fn caption_list_track_filter_never_falls_back_to_every_track() {
     let mut s = demo();
     s.execute("captions.newTrack", json!({})).unwrap();

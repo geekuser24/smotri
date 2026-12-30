@@ -903,6 +903,13 @@ fn upgrade_caption(s: &mut Session, p: &Value) -> Result<Value> {
             filmcraft_project::CaptionAnchor::Top => margin + size,
             filmcraft_project::CaptionAnchor::Middle => h as f64 / 2.0 - (lines - 1.0) * line_h / 2.0 + size * 0.35,
         };
+        let dy = st.offset_y_pixels(h);
+        let first_baseline = if dy != 0 {
+            let last = (h as f64 - (lines - 1.0) * line_h - size * 0.25).max(0.0);
+            (first_baseline + f64::from(dy)).clamp(size.max(0.0).min(last), last)
+        } else {
+            first_baseline
+        };
         let mut layer = graphic::new_text_layer(&text, Vec2::new(x, first_baseline), size);
         let set = |e: &mut EffectInstance, k: &str, v: ParamValue| {
             e.params.insert(k.into(), filmcraft_project::Param::new(v));

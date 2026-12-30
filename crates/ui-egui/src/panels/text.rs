@@ -168,9 +168,9 @@ fn captions(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     // ---- style strip
-    let style_h = 30.0;
+    let style_h = if rect.width() < 700.0 { 58.0 } else { 30.0 };
     let style_rect = Rect::from_min_max(pos2(rect.min.x + 10.0, rect.max.y - style_h), pos2(rect.max.x - 10.0, rect.max.y - 2.0));
-    style_strip(app, ui, style_rect, track_idx, &mut actions);
+    style_strip(app, ui, style_rect, track, seq.settings.height, &mut actions);
 
     // ---- segment list
     let list = Rect::from_min_max(pos2(rect.min.x + 6.0, bar.max.y + 8.0), pos2(rect.max.x - 6.0, style_rect.min.y - 6.0));
@@ -650,9 +650,10 @@ fn filmcraft_speech_available(app: &FilmcraftApp) -> bool {
     app.session.speech_host.is_some() || app.session.transcriber.is_some() || filmcraft_engine::transcript::speech_available()
 }
 
-fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: usize, actions: &mut Vec<(String, Value)>) {
-    let Some(tr) = app.session.active_sequence().and_then(|q| q.caption_tracks.get(track_idx)).cloned() else { return };
-    let st = tr.style.clone();
+fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, tr: &filmcraft_project::CaptionTrack, height: u32, actions: &mut Vec<(String, Value)>) {
+    let st = &tr.style;
+    let separate_row = r.height() > 30.;
+    let r = Rect::from_min_size(r.min, vec2(r.width(), 28.));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("caption-style"));
     child.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -707,19 +708,45 @@ fn style_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: Rect, track_idx: us
                 actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "align": name})));
             }
         }
-        ui.label(egui::RichText::new(tl!("Position")).size(11.0).color(app.tokens.text_dim));
-        for (a, name, tip) in [
-            (CaptionAnchor::Top, "top", tl!("Position: top")),
-            (CaptionAnchor::Middle, "middle", tl!("Position: middle")),
-            (CaptionAnchor::Bottom, "bottom", tl!("Position: bottom")),
-        ] {
-            let resp = ui.selectable_label(st.anchor == a, name[..1].to_uppercase()).on_hover_text(tip);
-            app.auto.add(&format!("text.captions.style.anchor.{name}"), resp.rect, name);
-            if resp.clicked() {
-                actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "anchor": name})));
-            }
+        if !separate_row {
+            caption_position(app, ui, tr, height, actions);
         }
     });
+    if separate_row {
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.translate(vec2(0., 28.))).id_salt("caption-position"));
+        row.horizontal_centered(|ui| caption_position(app, ui, tr, height, actions));
+    }
+}
+
+fn caption_position(app: &mut FilmcraftApp, ui: &mut egui::Ui, tr: &filmcraft_project::CaptionTrack, height: u32, actions: &mut Vec<(String, Value)>) {
+    let st = &tr.style;
+    ui.spacing_mut().item_spacing.x = 6.0;
+    ui.label(egui::RichText::new(tl!("Position")).size(11.0).color(app.tokens.text_dim));
+    for (a, name, tip) in [
+        (CaptionAnchor::Top, "top", tl!("Position: top")),
+        (CaptionAnchor::Middle, "middle", tl!("Position: middle")),
+        (CaptionAnchor::Bottom, "bottom", tl!("Position: bottom")),
+    ] {
+        let resp = ui.selectable_label(st.anchor == a, name[..1].to_uppercase()).on_hover_text(tip);
+        app.auto.add(&format!("text.captions.style.anchor.{name}"), resp.rect, name);
+        if resp.clicked() {
+            actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "anchor": name})));
+        }
+    }
+    // Keep an in-progress drag local. Commit once on release so undo restores the old position.
+    let limit = height.min(filmcraft_project::MAX_FRAME_SIDE) as i32;
+    let current = st.offset_y_pixels(height);
+    let id = ui.id().with(("caption-y", tr.id.0));
+    let mut pixels = ui.data_mut(|d| d.remove_temp::<i32>(id)).unwrap_or(current);
+    let resp = ui
+        .add(egui::DragValue::new(&mut pixels).range(-limit..=limit).speed(1.).prefix("Y ").suffix(" px").update_while_editing(false))
+        .on_hover_text(tl!("Vertical offset in pixels. Negative moves up, positive moves down."));
+    app.auto.add_response("text.captions.style.offsetY", &resp, "Caption Y offset (px)");
+    if resp.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, pixels));
+    } else if (resp.drag_stopped() || resp.changed()) && pixels != current && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(("captions.setStyle".into(), json!({"track": tr.id.0, "offsetY":pixels})));
+    }
 }
 
 fn run(app: &mut FilmcraftApp, ui: &egui::Ui, actions: Vec<(String, Value)>) {

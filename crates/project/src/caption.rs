@@ -88,6 +88,10 @@ pub struct CaptionStyle {
     pub anchor: CaptionAnchor,
     /// Distance from the anchored frame edge, as a fraction of the frame height.
     pub margin: f32,
+    /// Signed offset from the anchor, stored as a frame-height fraction so proxy renders scale it.
+    /// Positive values move the block down. An explicit WebVTT line replaces the anchor only.
+    #[serde(skip_serializing_if = "zero_offset")]
+    pub offset_y: f32,
     /// Line height as a multiple of the font size.
     pub line_spacing: f32,
     /// Text outline width in pixels at 1080 lines (0 = none).
@@ -106,10 +110,35 @@ impl Default for CaptionStyle {
             align: CaptionAlign::Center,
             anchor: CaptionAnchor::Bottom,
             margin: 0.08,
+            offset_y: 0.0,
             line_spacing: 1.25,
             outline: 0.0,
             outline_color: [0, 0, 0, 255],
         }
+    }
+}
+
+fn zero_offset(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl CaptionStyle {
+    /// Convert a sequence-pixel offset once, before rendering at any preview or delivery size.
+    pub fn set_offset_y_pixels(&mut self, pixels: i32, height: u32) -> Result<(), String> {
+        if !(1..=crate::MAX_FRAME_SIDE).contains(&height) || pixels.unsigned_abs() > height {
+            return Err("Caption offset cannot exceed the frame height".into());
+        }
+        self.offset_y = pixels as f32 / height as f32;
+        Ok(())
+    }
+
+    /// Round separately from the anchor so moving by one sequence pixel is exact at full resolution.
+    pub fn offset_y_pixels(&self, height: u32) -> i32 {
+        if !self.offset_y.is_finite() {
+            return 0;
+        }
+        let pixels = (self.offset_y.abs().min(1.0) * height.min(crate::MAX_FRAME_SIDE) as f32).round() as i32;
+        if self.offset_y < 0.0 { -pixels } else { pixels }
     }
 }
 
@@ -302,6 +331,22 @@ pub fn plain_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_style_legacy_projects_default_to_no_offset() {
+        let mut style: CaptionStyle = serde_json::from_str(r#"{"anchor":"Middle","margin":0.2}"#).unwrap();
+        assert_eq!(style.anchor, CaptionAnchor::Middle);
+        assert_eq!(style.offset_y_pixels(1920), 0);
+        assert!(serde_json::to_value(&style).unwrap().get("offset_y").is_none());
+        for (dy, h) in [(0, 0), (i32::MIN, 1920), (1, u32::MAX), (1081, 1080)] {
+            assert!(style.set_offset_y_pixels(dy, h).is_err());
+            assert_eq!(style.offset_y_pixels(1920), 0);
+        }
+        style.set_offset_y_pixels(-237, 1920).unwrap();
+        let restored: CaptionStyle = serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+        assert_eq!(restored.offset_y_pixels(1920), -237);
+        assert_eq!(restored.offset_y_pixels(3840), -474);
+    }
 
     #[test]
     fn plain() {

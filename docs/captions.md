@@ -34,6 +34,16 @@ Details of each format and the SCC encoder are in [`crates/captions/README.md`](
 
 ## Editing
 
+In **Text ▸ Captions**, choose the anchor, then type or drag **Y** to move the track one
+sequence pixel at a time. Negative values move up and positive values move down. Zero restores
+the anchor. The same control in **Vertical Videos** uses the output format's pixels and saves
+as `options.captionOffsetY` in templates. Both controls accept integers up to one frame height
+in either direction. A cue with a WebVTT line position moves relative to its own line.
+
+The project stores this adjustment as a fraction of frame height so scaled previews and burned-in
+exports follow the sequence. Rendering stops the block at the frame edge to keep the text visible.
+Exporting a separate subtitle file preserves the original cue settings.
+
 | Command | Menu / shortcut | Params |
 |---|---|---|
 | `captions.newTrack` | Sequence ▸ Captions ▸ Add New Caption Track… (⌥⌘A) | `format`, `name`, `language` |
@@ -51,7 +61,7 @@ Details of each format and the SCC encoder are in [`crates/captions/README.md`](
 | `edit.copy` / `edit.cut` / `edit.paste` / `edit.pasteInsert` | ⌘C / ⌘X / ⌘V / ⇧⌘V with only captions selected | captions paste at the playhead on the tracks they came from, overwriting (Paste Insert pushes later captions on); Paste places whichever of clips or captions was copied last |
 | `captions.select`, `captions.goTo` | click / number button | `captions`, `add` / `caption` |
 | `captions.setTrack` | caption track header (eye, lock) | `track`, `name`, `format`, `language`, `enabled`, `locked`, `syncLock` |
-| `captions.setStyle` | Text panel style strip | `track`, `size`, `color`, `background`, `backgroundColor`, `outline`, `outlineColor`, `align`, `anchor`, `margin`, `lineSpacing`, `reset` |
+| `captions.setStyle` | Text panel style strip | `track`, `size`, `color`, `background`, `backgroundColor`, `outline`, `outlineColor`, `align`, `anchor`, `offsetY`, `margin`, `lineSpacing`, `reset` |
 | `captions.deleteTrack` | | `track` |
 | `captions.import` / `captions.export` | File ▸ Export ▸ Captions… | `path`, `format`, `track`, `dropFrame` |
 | `captions.list` | (query) | `track` — tracks, styles and captions with timecodes (a `track` that names no caption track is an error) |

@@ -292,6 +292,7 @@ fn upgrade_caption_to_graphic() {
     let caps = s.execute("captions.list", json!({})).unwrap()["tracks"][0]["captions"].clone();
     let before = caps.as_array().unwrap().len();
     let cap = caps.as_array().unwrap().iter().find(|c| c["text"] == "Hello <i>there</i>").unwrap().clone();
+    s.execute("captions.setStyle", json!({"track":"C1","anchor":"top","margin":0.0,"size":54,"offsetY":47})).unwrap();
     let r = s.execute("graphics.upgradeCaption", json!({})).unwrap();
     assert_eq!(r["upgraded"], 1);
     let c = ClipId(r["clips"][0].as_u64().unwrap());
@@ -299,7 +300,11 @@ fn upgrade_caption_to_graphic() {
     let it = item(&s, c);
     assert_eq!(it.start.0, cap["start"].as_i64().unwrap());
     assert_eq!(it.end().0, cap["end"].as_i64().unwrap());
-    let ex = it.effects.iter().find(|e| e.effect == "graphic_text").unwrap().layer.as_ref().unwrap();
+    let text = it.effects.iter().find(|e| e.effect == "graphic_text").unwrap();
+    let ParamValue::Vec2(position) = &text.param("position").unwrap().value else { panic!("text layer position") };
+    let expected = 54.0 * (f64::from(canvas(&s).1) / 1080.0) + 47.0;
+    assert!((position.y - expected).abs() < 0.001);
+    let ex = text.layer.as_ref().unwrap();
     assert_eq!((ex.runs[0].start, ex.runs[0].end, ex.runs[0].style.faux_italic), (6, 11, Some(true)));
     let after = s.execute("captions.list", json!({})).unwrap()["tracks"][0]["captions"].as_array().unwrap().len();
     assert_eq!(after, before - 1, "the caption became a graphic");

@@ -248,6 +248,7 @@ fn track_json(s: &Session, t: &CaptionTrack, index: usize) -> Value {
             "font": t.style.font, "size": t.style.size, "color": hex(t.style.color),
             "background": t.style.background, "backgroundColor": hex(t.style.background_color),
             "align": format!("{:?}", t.style.align).to_lowercase(), "anchor": format!("{:?}", t.style.anchor).to_lowercase(),
+            "offsetY": s.active_sequence().map(|q| t.style.offset_y_pixels(q.settings.height)),
             "margin": t.style.margin, "lineSpacing": t.style.line_spacing, "outline": t.style.outline, "outlineColor": hex(t.style.outline_color),
         },
         "captions": t.captions.iter().map(|c| caption_json(s, c)).collect::<Vec<_>>(),
@@ -353,7 +354,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Caption Track Style",
             &[],
             None,
-            r##"{"track":id|"C1","font":str?,"size":f32?,"color":"#rrggbb[aa]"?,"background":bool?,"backgroundColor":"#rrggbbaa"?,"align":"left|center|right"?,"anchor":"top|middle|bottom"?,"margin":0..0.45 (fraction of frame height)?,"lineSpacing":f32?,"outline":f32?,"outlineColor":str?,"reset":bool?}"##,
+            r##"{"track":id|"C1","font":str?,"size":f32?,"color":"#rrggbb[aa]"?,"background":bool?,"backgroundColor":"#rrggbbaa"?,"align":"left|center|right"?,"anchor":"top|middle|bottom"?,"offsetY":int (sequence pixels, positive down)?,"margin":0..0.45 (fraction of frame height)?,"lineSpacing":f32?,"outline":f32?,"outlineColor":str?,"reset":bool?}"##,
             has_caption_track,
             |s, p| {
                 let tid = track_param(s, p).ok_or_else(|| {
@@ -368,10 +369,17 @@ pub fn commands() -> Vec<CommandSpec> {
                 let p = p.clone();
                 s.edit("Caption Style", |pr, st| {
                     let seq = st.active_sequence.ok_or(EngineError::NoSequence)?;
-                    let t = pr.sequence_mut(seq).and_then(|q| q.caption_track_mut(tid)).ok_or(EngineError::NoSequence)?;
+                    let q = pr.sequence_mut(seq).ok_or(EngineError::NoSequence)?;
+                    let height = q.settings.height;
+                    let t = q.caption_track_mut(tid).ok_or(EngineError::NoSequence)?;
                     let y = &mut t.style;
                     if bool_p(&p, "reset").unwrap_or(false) {
                         *y = CaptionStyle::default();
+                    }
+                    if let Some(value) = p.get("offsetY") {
+                        let pixels =
+                            value.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad("captions.setStyle", "offsetY must be an integer"))?;
+                        y.set_offset_y_pixels(pixels, height).map_err(|e| bad("captions.setStyle", e))?;
                     }
                     if let Some(v) = str_p(&p, "font") {
                         y.font = v.to_string();

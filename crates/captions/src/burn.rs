@@ -218,6 +218,15 @@ fn render_at(c: &Caption, style: &CaptionStyle, w: usize, h: usize, elapsed: Tic
         .collect();
     let outline = (style.outline * scale).clamp(0.0, MAX_OUTLINE_RADIUS);
     let grow = outline.ceil() + 1.0;
+    let dy = style.offset_y_pixels(h as u32);
+    // Keep the full block (including its outline) visible at either edge. Preserve legacy
+    // zero-offset positioning. For imported WebVTT, move relative to the cue's own line.
+    let top = if dy != 0 {
+        let last = (h as f32 - block_h - grow).floor().max(0.0);
+        (top + dy as f32).clamp(grow.min(last), last)
+    } else {
+        top
+    };
     let bx0 = xs.iter().zip(&widths).map(|(x, _)| x - pad_x - grow).fold(f32::MAX, f32::min).floor();
     let bx1 = xs.iter().zip(&widths).map(|(x, lw)| x + lw + pad_x + grow).fold(f32::MIN, f32::max).ceil();
     let by0 = (top - grow).floor();
@@ -434,6 +443,24 @@ mod tests {
         let o = render_caption(&c, &CaptionStyle::default(), 1280, 720).unwrap();
         assert!((o.y - 360).abs() < 4, "{}", o.y);
         assert!(o.x < 120, "{}", o.x);
+        let shifted = CaptionStyle { offset_y: 0.1, ..Default::default() };
+        assert_eq!(render_caption(&c, &shifted, 1280, 720).unwrap().y - o.y, 72);
+    }
+
+    #[test]
+    fn caption_offset_stays_in_frame_and_ignores_corrupt_values() {
+        let mut st = CaptionStyle { anchor: CaptionAnchor::Middle, outline: 4.0, ..Default::default() };
+        let render = |st: &CaptionStyle| render_caption(&cap("Test"), st, 640, 360).unwrap();
+        let base = render(&st);
+        st.offset_y = -2.0;
+        assert_eq!(render(&st).y, 0);
+        st.offset_y = 2.0;
+        let end = render(&st);
+        assert_eq!(end.y as usize + end.h, 360);
+        for offset in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            st.offset_y = offset;
+            assert_eq!(render(&st), base);
+        }
     }
 
     #[test]

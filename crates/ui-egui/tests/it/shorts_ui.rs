@@ -87,14 +87,28 @@ fn stream_trio_from_review_is_one_edit() {
     click(&mut h, "shorts.variants.0");
     click(&mut h, "shorts.stream");
     assert_eq!(h.state().shorts.options.layouts, ["cameraTop", "cameraBottom", "pip"]);
+    assert!(h.state().shorts.options.auto_camera);
+    click(&mut h, "shorts.autoCamera");
+    assert!(!h.state().shorts.options.auto_camera);
+    click(&mut h, "shorts.autoCamera");
+    assert!(h.state().shorts.options.auto_camera);
     click(&mut h, "shorts.frameOverride");
     assert_eq!(h.state_mut().session.execute("shorts.status", json!({})).unwrap()["proposals"][0]["parts"][0]["cameraRect"], json!([0, 0, 28, 28]));
     h.state_mut().shorts.template_name = "Стрим 30".into();
+    h.state_mut().shorts.options.caption_offset_y = 33;
+    frames(&mut h, 3);
+    click(&mut h, "shorts.captionOffsetY.reset");
+    assert_eq!(h.state().shorts.options.caption_offset_y, 0);
+    h.state_mut().shorts.options.caption_offset_y = -105;
     shot(&mut h, "03-style");
     assert_eq!(h.state().session.project, before);
     click(&mut h, "shorts.create");
     assert_eq!(h.state().shorts.page, "export");
     assert_eq!(h.state().shorts.export_selected.len(), 3);
+    for &id in &h.state().shorts.export_selected {
+        let seq = h.state().session.project.sequence(id).unwrap();
+        assert_eq!(seq.caption_tracks[0].style.offset_y_pixels(seq.settings.height), -105);
+    }
     shot(&mut h, "04-export");
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!(h.state().session.project, before);

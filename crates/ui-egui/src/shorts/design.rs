@@ -48,6 +48,9 @@ fn layout(app: &mut FilmcraftApp, ui: &mut Ui, o: &mut Options) {
         &mut o.format,
         &[("9:16", "9:16  ·  1080 × 1920"), ("4:5", "4:5  ·  1080 × 1350"), ("1:1", "1:1  ·  1080 × 1080"), ("16:9", "16:9  ·  1920 × 1080")],
     );
+    // Keep saved pixel offsets valid when switching to a shorter frame with captions disabled.
+    let limit = o.caption_offset_limit();
+    o.caption_offset_y = o.caption_offset_y.clamp(-limit, limit);
     ui.horizontal_wrapped(|ui| {
         ui.strong(l("Компоновки", "Layouts"));
         ui.label(format!("{} / 3", layouts(o).len()));
@@ -194,6 +197,17 @@ fn captions(app: &mut FilmcraftApp, ui: &mut Ui, o: &mut Options) {
     });
     ui.label(l("Положение", "Position"));
     choice(app, ui, "shorts.position", &mut o.position, &[("top", l("Сверху", "Top")), ("center", l("По центру", "Center")), ("bottom", l("Снизу", "Bottom"))]);
+    ui.horizontal_wrapped(|ui| {
+        let limit = o.caption_offset_limit();
+        ui.label(l("Смещение по Y", "Vertical offset"));
+        let r = ui
+            .add(egui::DragValue::new(&mut o.caption_offset_y).range(-limit..=limit).speed(1.).suffix(l(" пикс.", " px")))
+            .on_hover_text(l("Минус — выше, плюс — ниже. В пикселях готового видео.", "Negative moves up, positive moves down. Measured in output pixels."));
+        app.auto.add_response("shorts.captionOffsetY", &r, "Caption Y offset (px)");
+        if button(app, ui, "shorts.captionOffsetY.reset", l("Сбросить", "Reset"), o.caption_offset_y != 0) {
+            o.caption_offset_y = 0;
+        }
+    });
     ui.label(l("Появление", "Entrance"));
     choice(
         app,

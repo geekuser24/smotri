@@ -7,7 +7,7 @@ pub(super) fn source(app: &FilmcraftApp, d: &State) -> Option<ItemId> {
 pub fn analysis_params(app: &FilmcraftApp, d: &State) -> Value {
     let mut p = json!({"sequence":source(app,d),"duration":d.duration,
         "scope":if d.scope=="active"{"sequence"}else{d.scope.as_str()},
-        "analyst":d.analyst,"speech":d.speech,"limit":d.limit});
+        "analyst":d.analyst,"trackCamera":d.options.auto_camera,"speech":d.speech,"limit":d.limit});
     if !d.model.trim().is_empty() && d.analyst != "local" {
         p["model"] = json!(d.model.trim());
     }
@@ -114,6 +114,7 @@ fn input(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut State) {
         let r = ui.add(egui::Slider::new(&mut d.limit, 1..=12));
         app.auto.add_response("shorts.limit", &r, "Number of stories");
     });
+    check(app, ui, "shorts.trackCamera", &mut d.options.auto_camera, l("Найти веб-камеру на устройстве", "Find webcam on this device"));
 }
 
 fn speech(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut State, action: &mut Action) {

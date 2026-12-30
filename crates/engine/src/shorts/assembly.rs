@@ -14,6 +14,7 @@ pub struct Options {
     pub layout: String,
     pub layouts: Vec<String>,
     pub camera_percent: u32,
+    pub auto_camera: bool,
     /// Left, top, width, height as percentages of the source frame.
     pub camera_rect: [u32; 4],
     pub game_x: u32,
@@ -21,6 +22,8 @@ pub struct Options {
     pub caption_preset: String,
     pub font: String,
     pub position: String,
+    /// Signed offset from the caption anchor in output pixels. Positive moves down.
+    pub caption_offset_y: i32,
     pub animation: String,
     pub color: [u8; 3],
     pub accent: [u8; 3],
@@ -39,12 +42,14 @@ impl Default for Options {
             layout: "auto".into(),
             layouts: Vec::new(),
             camera_percent: 30,
+            auto_camera: true,
             camera_rect: [0, 0, 28, 28],
             game_x: 50,
             captions: true,
             caption_preset: "bold".into(),
             font: "Inter".into(),
             position: "bottom".into(),
+            caption_offset_y: 0,
             animation: "none".into(),
             color: [255; 3],
             accent: [255, 226, 90],
@@ -74,8 +79,16 @@ impl Options {
         if self.layouts.is_empty() { std::slice::from_ref(&self.layout) } else { &self.layouts }
     }
 
+    /// Maximum absolute caption offset in pixels for the selected output format.
+    pub fn caption_offset_limit(&self) -> i32 {
+        self.frame_size().map_or(0, |(_, height)| height as i32)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        self.frame_size()?;
+        let (_, height) = self.frame_size()?;
+        if self.caption_offset_y.unsigned_abs() > height {
+            return Err(err("Caption offset cannot exceed the frame height"));
+        }
         if !(1..=5).contains(&self.versions) {
             return Err(err("Select 1–5 versions per layout"));
         }
@@ -140,6 +153,7 @@ impl Panel {
 struct Framing {
     source: Panel,
     camera: Panel,
+    focus: f64,
     frame: Panel,
     par: f64,
     share: f64,
@@ -156,11 +170,18 @@ impl Framing {
         Ok(Self {
             source: Panel::new(0., 0., sw, sh),
             camera: Panel::new(x * sw, y * sh, w * sw, h * sh),
+            focus: 0.5,
             frame: Panel::new(0., 0., f64::from(fw), f64::from(fh)),
             par,
             share: f64::from(o.camera_percent) / 100.,
             game_x: f64::from(o.game_x) * sw / 100.,
         })
+    }
+
+    fn with_camera(mut self, [x, y, w, h]: [f64; 4]) -> Self {
+        let src = self.source;
+        self.camera = Panel::new(x * src.width, y * src.height, w * src.width, h * src.height);
+        self
     }
 
     fn motion(&self, c: &mut TrackItem, from: Panel, to: Panel, scale: f64, focus: f64, crop: bool) -> Result<()> {
@@ -207,7 +228,7 @@ impl Framing {
                     }
                     _ => Panel::new(0., if top { 0. } else { h - cam_h }, w, cam_h),
                 };
-                self.motion(c, cam, target, (target.width / cam.width).max(target.height / cam.height), cam.center.x, true)?;
+                self.motion(c, cam, target, (target.width / cam.width).max(target.height / cam.height), cam.center.x + (self.focus - 0.5) * cam.width, true)?;
             }
             "cameraTop" | "cameraBottom" => {
                 let game = Panel::new(0., if top { cam_h } else { 0. }, w, h - cam_h);
@@ -322,7 +343,8 @@ fn timeline(parts: &[Part], rate: FrameRate, source_end: Tick, max_seconds: u32,
     Ok(cuts)
 }
 
-fn caption_track(o: &Options, id: filmcraft_project::TrackId, version: u32) -> CaptionTrack {
+fn caption_track(o: &Options, id: filmcraft_project::TrackId, version: u32) -> Result<CaptionTrack> {
+    let (_, height) = o.frame_size()?;
     let mut track = CaptionTrack::new(id, "Word captions".into(), CaptionFormat::Subtitle);
     let st = &mut track.style;
     st.font = o.font.clone();
@@ -331,6 +353,7 @@ fn caption_track(o: &Options, id: filmcraft_project::TrackId, version: u32) -> C
     st.size = (size + variation).clamp(12., 140.);
     st.background = o.caption_preset == "boxed";
     st.outline = o.outline as f32;
+    st.set_offset_y_pixels(o.caption_offset_y, height).map_err(err)?;
     st.anchor = match o.position.as_str() {
         "top" => CaptionAnchor::Top,
         "center" => CaptionAnchor::Middle,
@@ -338,7 +361,7 @@ fn caption_track(o: &Options, id: filmcraft_project::TrackId, version: u32) -> C
     };
     let [r, g, b] = o.color;
     st.color = [r, g, b, 255];
-    track
+    Ok(track)
 }
 
 fn cue(o: &Options, id: filmcraft_project::ClipId, words: &[(&str, TimeRange)]) -> Option<Caption> {
@@ -369,7 +392,7 @@ pub fn preview_captions(o: &Options, text: &str, w: usize, h: usize) -> Option<f
         return None;
     }
     o.validate().ok()?;
-    let mut track = caption_track(o, filmcraft_project::TrackId(1), 0);
+    let mut track = caption_track(o, filmcraft_project::TrackId(1), 0).ok()?;
     let words: Vec<_> = text
         .split_whitespace()
         .take(o.words as usize)
@@ -442,25 +465,63 @@ struct Builder<'a> {
     settings: SequenceSettings,
     has_audio: bool,
     framing: Framing,
+    track: camera::Track,
     natural_cuts: Vec<Tick>,
     transcript: &'a Transcript,
 }
 
 impl Builder<'_> {
+    /// Only the webcam layer is animated. A new overlay position is a cut,
+    /// so never sweep the crop through the intervening gameplay.
+    fn animate_camera(&self, clip: &mut TrackItem, mode: &str, cut: Cut, track: &[camera::Point]) -> Result<()> {
+        use filmcraft_project::{Interpolation, Keyframe};
+        let mut sample = clip.clone();
+        sample.effects.retain(|fx| fx.effect != "crop");
+        let base_len = sample.effects.len();
+        for (i, p) in track.iter().enumerate() {
+            let time = if i == 0 { Tick::ZERO } else { self.settings.frame_rate.snap_nearest(cut.local_at(Tick::from_units(p.at_ms, 1000))) };
+            if time >= clip.duration {
+                break;
+            }
+            sample.effects.truncate(base_len);
+            let mut framing = self.framing.with_camera(p.bounds.map(f64::from));
+            framing.focus = f64::from(p.focus) / 100.;
+            framing.place(&mut sample, mode, 1, self.options)?;
+            for (id, keys) in [("motion", &["anchor", "position", "scale"][..]), ("crop", &["left", "right", "top", "bottom"][..])] {
+                for &key in keys {
+                    let v = sample.effect(id).and_then(|e| e.param(key)).ok_or_else(|| err("Missing camera parameter"))?.value.clone();
+                    let param = clip.effect_mut(id).and_then(|e| e.params.get_mut(key)).ok_or_else(|| err("Cannot animate camera"))?;
+                    if let Some(last) = param.keyframes.last_mut().filter(|k| k.time == time) {
+                        last.value = v;
+                    } else {
+                        let mut k = Keyframe::new(time, v);
+                        k.interp = Interpolation::Hold;
+                        param.keyframes.push(k);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn assemble(&self, pr: &mut Project, id: ItemId, cuts: &[Cut], layout: &str, version: u32) -> Result<()> {
         let o = self.options;
         let rate = self.settings.frame_rate;
         let mut video = [Vec::new(), Vec::new()];
         let mut audio = Vec::new();
-        let mut captions = caption_track(o, filmcraft_project::TrackId(pr.alloc_id()), version);
+        let mut captions = caption_track(o, filmcraft_project::TrackId(pr.alloc_id()), version)?;
         captions.language = self.transcript.language.chars().take(64).collect();
         let mut scene = version as usize;
         for &cut in cuts {
-            let mut framing = self.framing;
-            if let Some(rect) = cut.camera_rect {
-                let [x, y, w, h] = rect.map(|v| f64::from(v) / 100.);
-                let src = framing.source;
-                framing.camera = Panel::new(x * src.width, y * src.height, w * src.width, h * src.height);
+            let track = if o.auto_camera && cut.camera_rect.is_none() && matches!(layout, "cameraTop" | "cameraBottom" | "reaction" | "pip") {
+                self.track.section(cut.requested.start.to_units_floor(1000), cut.requested.end().to_units_floor(1000))
+            } else {
+                Vec::new()
+            };
+            let rect = cut.camera_rect.map(|r| r.map(|v| f64::from(v) / 100.)).or_else(|| track.first().map(|p| p.bounds.map(f64::from)));
+            let mut framing = rect.map_or(self.framing, |r| self.framing.with_camera(r));
+            if let Some(point) = track.first() {
+                framing.focus = f64::from(point.focus) / 100.;
             }
             let speed = cut.speed_percent as f64 / 100.;
             let mut at = Tick::ZERO;
@@ -485,6 +546,9 @@ impl Builder<'_> {
                     // The reviewed mix and picture are from the complete sequence, including multicam edits.
                     clip.multicam = None;
                     framing.place(&mut clip, mode, layer, o)?;
+                    if track.len() > 1 && (mode == "reaction" || layer == 1) {
+                        self.animate_camera(&mut clip, mode, cut, &track)?;
+                    }
                     if version > 0 && o.vary_color {
                         let mut color = fx("brightness_contrast")?;
                         set(&mut color, "brightness", ParamValue::Float(f64::from(version) * 2.))?;
@@ -587,7 +651,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     (settings.width, settings.height) = o.frame_size()?;
     settings.par = (1, 1);
     let has_audio = original.audio_tracks.iter().any(|t| !t.items.is_empty());
-    let builder = Builder { options: &o, source, settings, has_audio, framing, natural_cuts, transcript };
+    let builder = Builder { track: lock(&review.camera).clone(), options: &o, source, settings, has_audio, framing, natural_cuts, transcript };
     let ru = s.prefs.general.interface_language != "en";
     let ids = s.edit("Create vertical videos", |pr, _| {
         let existing = pr.root.children.iter().find_map(|e| match e {
@@ -663,6 +727,23 @@ mod tests {
     use filmcraft_project::transcript::Word;
 
     #[test]
+    fn caption_offset_is_exact_in_output_pixels_and_scales_in_the_preview() {
+        let render = |o: &Options, scale: usize| {
+            let (w, h) = o.frame_size().unwrap();
+            preview_captions(o, "Hello", w as usize / scale, h as usize / scale).unwrap().y
+        };
+        for (format, position, shift) in [("9:16", "bottom", -1), ("4:5", "top", 1), ("1:1", "center", -1), ("16:9", "bottom", 1)] {
+            let mut o: Options = serde_json::from_value(json!({"format":format,"position":position})).unwrap();
+            assert_eq!(o.caption_offset_y, 0);
+            let (base, half) = (render(&o, 1), render(&o, 2));
+            o.caption_offset_y = shift;
+            assert_eq!(render(&o, 1) - base, shift);
+            o.caption_offset_y = 32 * shift;
+            assert_eq!(render(&o, 2) - half, 16 * shift);
+        }
+    }
+
+    #[test]
     fn reordered_cuts_remap_picture_audio_and_cues_in_one_undo() {
         let mut s = fixture();
         {
@@ -674,7 +755,7 @@ mod tests {
             a.transcript.words.push(Word::new("Сначала", Tick::from_units(5100, 1000), Tick::from_units(5900, 1000)));
         }
         let before = s.project.clone();
-        let args = json!({"selected":[0],"options":{"layouts":["cameraTop","cameraBottom","pip"],"versions":2}});
+        let args = json!({"selected":[0],"options":{"layouts":["cameraTop","cameraBottom","pip"],"versions":2,"captionOffsetY":-135}});
         let made = s.execute("shorts.create", args.clone()).unwrap();
         let ids = made["sequences"].as_array().unwrap();
         assert_eq!(ids.len(), 6);
@@ -696,7 +777,11 @@ mod tests {
                 assert_eq!(t.items[0].end(), t.items[1].start);
                 assert_eq!(t.items[1].end(), q.duration());
             }
-            let cues = &q.caption_tracks[0].captions;
+            let track = &q.caption_tracks[0];
+            assert_eq!(track.style.offset_y_pixels(q.settings.height), -135);
+            let saved = serde_json::to_value(track).unwrap();
+            assert_eq!(&serde_json::from_value::<CaptionTrack>(saved).unwrap(), track);
+            let cues = &track.captions;
             assert_eq!(cues.len(), 2);
             assert_eq!(cues[0].text, "Сначала");
             assert_eq!(cues[1].text, "Привет");
@@ -847,6 +932,10 @@ mod tests {
             json!({"words":0}),
             json!({"size":141}),
             json!({"outline":17}),
+            json!({"captionOffsetY":i32::MIN}),
+            json!({"captionOffsetY":1921}),
+            json!({"format":"1:1","captionOffsetY":1081}),
+            json!({"captionOffsetY":-4.5}),
             json!({"accent":[300,0,0]}),
         ] {
             assert!(s.execute("shorts.create", json!({"selected":[0],"options":options})).is_err());

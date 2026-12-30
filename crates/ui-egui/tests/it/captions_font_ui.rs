@@ -62,6 +62,25 @@ impl Driver {
 }
 
 #[test]
+fn caption_y_offset_accepts_signed_pixel_input_and_one_undo() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.ok("engine.execute", json!({"command": "captions.newTrack", "params": {"format": "Subtitle"}}));
+    d.frames(2);
+    d.ok("ui.click", json!({"id":"text.tab.Captions"}));
+    d.frames(3);
+    d.ok("ui.click", json!({"id":"text.captions.style.offsetY"}));
+    d.frames(2);
+    d.ok("ui.type", json!({"text":"-47"}));
+    d.ok("ui.key", json!({"key":"Enter"}));
+    d.frames(2);
+    let list = json!({"command":"captions.list","params":{}});
+    assert_eq!(d.ok("engine.execute", list.clone())["tracks"][0]["style"]["offsetY"], -47);
+    d.ok("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(d.ok("engine.execute", list)["tracks"][0]["style"]["offsetY"], 0);
+}
+
+#[test]
 fn caption_font_picker_sets_the_track_font() {
     let mut d = Driver::demo();
     d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));

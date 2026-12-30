@@ -2628,6 +2628,7 @@
 	Position: bottom	Позиция: внизу
 	Position: middle	Позиция: средняя
 	Position: top	Позиция: сверху
+	Vertical offset in pixels. Negative moves up, positive moves down.	Смещение по Y в пикселях. Минус — выше, плюс — ниже.
 	Post-Fader	Пост-фейдер
 	Post-roll	Пост-ролл
 	Post-roll:	Пост-ролл:

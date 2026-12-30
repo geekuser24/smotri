@@ -51,6 +51,7 @@ fn request(s: &Session, p: &Value, source: ItemId, q: &Sequence) -> Result<Reque
     Ok(Request {
         region: Part { start_ms: a.to_units_floor(1000), end_ms: b.to_units_floor(1000), camera_rect: None },
         scope: scope.into(),
+        track_camera: p.get("trackCamera").map_or(Some(true), Value::as_bool).ok_or_else(|| err("Invalid trackCamera flag"))?,
         speech: speech.into(),
         analyst: analyst.into(),
         model: model.into(),
@@ -129,7 +130,7 @@ fn existing(pr: &Project, q: &Sequence, r: &Part) -> Result<Option<(Transcript, 
     }
     Ok(None)
 }
-fn check(progress: &Progress) -> Result<()> {
+pub(super) fn check(progress: &Progress) -> Result<()> {
     if progress.cancel.load(Ordering::Acquire) { Err(err("Cancelled")) } else { Ok(()) }
 }
 
@@ -254,10 +255,9 @@ pub(super) fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     if s.shorts.as_ref().is_some_and(|r| s.jobs.iter().any(|j| j.id == r.job && !j.progress.finished.load(Ordering::Acquire))) {
         return Err(err("Analysis is already running"));
     }
-    if !p
-        .as_object()
-        .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "sequence" | "scope" | "speech" | "analyst" | "limit" | "duration" | "srt" | "model")))
-    {
+    if !p.as_object().is_some_and(|o| {
+        o.keys().all(|k| matches!(k.as_str(), "sequence" | "scope" | "speech" | "analyst" | "limit" | "duration" | "srt" | "model" | "trackCamera"))
+    }) {
         return Err(err("Invalid vertical video parameters"));
     }
     let source = match p.get("sequence") {
@@ -312,6 +312,7 @@ pub(super) fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let id = job.id;
     let review = Review {
+        camera: Default::default(),
         request: req.clone(),
         recognition,
         max_seconds: max,
@@ -327,6 +328,7 @@ pub(super) fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let result = job.result.clone();
     let output = review.result.clone();
     let cues = review.cues.clone();
+    let camera = review.camera.clone();
     let input = Input {
         source,
         request: req.clone(),
@@ -380,7 +382,14 @@ pub(super) fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             if checked.is_empty() {
                 return Err(err("No complete stories within the chosen range. Try another duration."));
             }
-            Ok(Analysis { transcript: tr, proposals: editorial::rank(checked, req.limit) })
+            let proposals = editorial::rank(checked, req.limit);
+            if req.track_camera {
+                *lock(&prog.status) = if ru { "Поиск веб-камеры на устройстве" } else { "Finding webcam locally" }.into();
+                let track = camera::scan(&input.provider, source, &proposals, &prog)?;
+                check(&prog)?;
+                *lock(&camera) = track;
+            }
+            Ok(Analysis { transcript: tr, proposals })
         };
         match work() {
             Ok(a) => {
@@ -490,7 +499,11 @@ mod tests {
         assert!(lo > 500 && hi - lo > 3200 && hi < 60_000);
         s.execute("timeline.select", json!({"clips":[clip],"linked":false})).unwrap();
         let stamp = |ms: i64| format!("00:00:{:02},{:03}", ms / 1000, ms % 1000);
-        let path = std::env::temp_dir().join(format!("smotri-cut-{}-{}.srt", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = std::env::temp_dir().join(format!(
+            "smotri-cut-{}-{}.srt",
+            std::process::id(),
+            chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_micros()
+        ));
         let mut file = std::fs::File::create_new(&path).unwrap();
         writeln!(
             file,
@@ -560,9 +573,11 @@ mod tests {
         let state = finish(&mut s);
         assert_eq!(state["transcriptSource"], "captions");
         assert_eq!(state["proposals"].as_array().unwrap().len(), 1);
-        s.execute("shorts.analyze", json!({"sequence":id,"speech":"visual","duration":30})).unwrap();
+        s.execute("shorts.analyze", json!({"sequence":id,"speech":"visual","duration":30,"trackCamera":false})).unwrap();
         let state = finish(&mut s);
         assert_eq!(state["transcriptSource"], "visual");
+        assert_eq!(state["trackCamera"], false);
+        assert_eq!(state["cameraTracks"][0][0], json!([]));
         assert!(state["proposals"][0]["score"].is_number());
     }
     #[test]
@@ -575,6 +590,7 @@ mod tests {
             json!({"limit":0}),
             json!({"duration":1}),
             json!({"limit":13}),
+            json!({"trackCamera":1}),
             json!({"speech":"bad"}),
             json!({"srt":"not-a-subtitle.txt"}),
             json!({"model":"z".repeat(129)}),

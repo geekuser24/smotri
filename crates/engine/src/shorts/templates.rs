@@ -37,11 +37,12 @@ mod tests {
     #[test]
     fn styles_roundtrip_without_source_or_secret() {
         let mut s = Session::default();
-        let data = json!({"name":"Мой стиль","options":{"layouts":["cameraTop","cameraBottom","pip"],"accent":[5,140,11],"words":4}});
+        let data = json!({"name":"Мой стиль","options":{"layouts":["cameraTop","cameraBottom","pip"],"accent":[5,140,11],"words":4,"captionOffsetY":-127}});
         s.execute("shorts.saveTemplate", data).unwrap();
         let mut prefs = s.prefs.to_value();
         prefs["shortsTemplates"]["broken"] = json!({"size":"invalid"});
         prefs["shortsTemplates"]["bad rect"] = json!({"cameraRect":[99,0,50,5]});
+        prefs["shortsTemplates"]["bad offset"] = json!({"format":"1:1","captionOffsetY":-1081});
         prefs["general"]["interfaceLanguage"] = json!("ru");
         let restored = crate::autosave::Preferences::from_value(prefs);
         assert_eq!(restored.shorts_templates.len(), 1);
@@ -50,6 +51,7 @@ mod tests {
         assert_eq!(style.layouts.len(), 3);
         assert_eq!(style.accent, [5, 140, 11]);
         assert_eq!(style.words, 4);
+        assert_eq!(style.caption_offset_y, -127);
         for bad in [json!({"name":" ","options":{}}), json!({"name":"n","options":{"cameraRect":[80,10,40,40]}}), json!({"name":"n","options":{"words":-5}})] {
             assert!(s.execute("shorts.saveTemplate", bad).is_err());
         }

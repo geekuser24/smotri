@@ -14,6 +14,7 @@ use std::sync::{
 };
 mod analysis;
 mod assembly;
+mod camera;
 mod editorial;
 mod templates;
 use analysis::analyze;
@@ -96,6 +97,7 @@ pub struct Analysis {
 struct Request {
     region: Part,
     scope: String,
+    track_camera: bool,
     speech: String,
     analyst: String,
     model: String,
@@ -104,6 +106,7 @@ struct Request {
 }
 pub struct Review {
     request: Request,
+    camera: Arc<Mutex<camera::Track>>,
     origin: Arc<Mutex<String>>,
     cues: Arc<Mutex<Option<Vec<Cue>>>>,
     pub max_seconds: u32,
@@ -164,8 +167,14 @@ pub fn inspect(s: &mut Session, _: &Value) -> Result<Value> {
     let j = s.jobs.iter().find(|j| j.id == r.job).ok_or_else(|| err("Shorts job missing"))?;
     let a = lock(&r.result);
     let failure = lock(&j.result).as_ref().and_then(|r| r.as_ref().err()).cloned();
-    Ok(json!({"job":r.job,"scope":r.request.scope,"analyst":r.request.analyst,"speech":r.request.speech,"model":r.request.model,
-            "limit":r.request.limit,"startMs":r.request.region.start_ms,"endMs":r.request.region.end_ms,"transcriptSource":lock(&r.origin).clone(),"duration":r.max_seconds,"source":r.source,"finished":j.progress.finished.load(Ordering::Acquire),"progress":j.progress.done.load(Ordering::Relaxed),"status":lock(&j.progress.status).clone(),"error":failure,"valid":Arc::ptr_eq(&s.project,&r.snapshot),"proposals":a.as_ref().map(|a|&a.proposals)}))
+    let camera = lock(&r.camera);
+    let tracks = a
+        .as_ref()
+        .map(|a| a.proposals.iter().map(|p| p.parts.iter().map(|part| camera.section(part.start_ms, part.end_ms)).collect::<Vec<_>>()).collect::<Vec<_>>());
+    Ok(
+        json!({"cameraTracks":tracks, "trackCamera":r.request.track_camera,"job":r.job,"scope":r.request.scope,"analyst":r.request.analyst,"speech":r.request.speech,"model":r.request.model,
+            "limit":r.request.limit,"startMs":r.request.region.start_ms,"endMs":r.request.region.end_ms,"transcriptSource":lock(&r.origin).clone(),"duration":r.max_seconds,"source":r.source,"finished":j.progress.finished.load(Ordering::Acquire),"progress":j.progress.done.load(Ordering::Relaxed),"status":lock(&j.progress.status).clone(),"error":failure,"valid":Arc::ptr_eq(&s.project,&r.snapshot),"proposals":a.as_ref().map(|a|&a.proposals)}),
+    )
 }
 pub fn validate(proposals: &[Proposal], duration_ms: i64, max_seconds: u32) -> Result<()> {
     if proposals.is_empty() || proposals.len() > 20 {
@@ -319,7 +328,7 @@ pub fn commands() -> Vec<CommandSpec> {
         menu: &[],
         shortcut: None,
         params: match id {
-            "shorts.analyze"=>"{sequence:id?,scope:sequence|selection?,duration:30|60|90?,limit:1..12?,analyst:local|ollama|openai|gemini|grok?,model:string?,speech:auto|visual|fresh?,srt:path?}",
+            "shorts.analyze"=>"{sequence:id?,scope:sequence|selection?,duration:30|60|90?,limit:1..12?,trackCamera:bool?,analyst:local|ollama|openai|gemini|grok?,model:string?,speech:auto|visual|fresh?,srt:path?}",
             "shorts.frame"=>"{index:u32,part:u32,cameraRect:[x,y,w,h]|null}",
             "shorts.recut"=>"{index:u32,parts:[{startMs:i64,endMs:i64}]}",
             "shorts.create"=>"{selected:[index],options:object?}",
@@ -351,6 +360,7 @@ mod tests {
             ..Default::default()
         };
         s.shorts = Some(Review {
+            camera: Default::default(),
             request: Request { region: Part { start_ms: 0, end_ms: 30000, camera_rect: None }, ..Default::default() },
             origin: Default::default(),
             cues: Default::default(),

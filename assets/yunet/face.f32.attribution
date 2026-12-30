@@ -1,0 +1,8 @@
+asset:        face.f32
+title:        YuNet face detection weights (March 2023)
+author:       Shiqi Yu
+source:       https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+license:      MIT
+license-file: assets/yunet/LICENSE.txt
+added:        2026-12-30 by Smotri contributors
+notes:        packaging/yunet_weights.py checks the original SHA-256, reorders channels for RGB and strips the unused landmark heads. CPU inference stays on the device.
