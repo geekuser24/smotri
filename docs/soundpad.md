@@ -4,7 +4,7 @@
 
 | Source | Search and playback |
 | --- | --- |
-| Smotri Sounds | Default. Search the published collection at smotri.cc in English or Russian, or leave the name blank to browse. No account or API key. The credit line distinguishes SFX Bank from original CC0 effects. |
+| Smotri Sounds | Default. Search by title, tag or related term in any of the 12 UI languages. Pick a category with or without a search term. Browsing, previewing and importing work without an account or API key. |
 | Openverse | Enter a query to search for MP3 previews of Freesound recordings marked CC0. The source link opens the Openverse record. Import uses the MP3 supplied by the catalog, which can differ from the original recording. Anonymous search quotas apply. |
 | MyInstants | Enter a query. With a personal token the editor searches MyInstants directly. Without one it asks the Smotri server, which requires an approved application token. If unavailable, open the search on the website or enter your own token in Settings. |
 | My sounds | Add folders under **Settings → SoundPad**. Browse or filter local audio, including nested directories. Import references the selected original. Removing a folder from the list leaves its files intact. |
@@ -22,9 +22,21 @@ The [MyInstants API](https://www.myinstants.com/api/v1/?format=api) requires a t
 
 Only provider-specific HTTPS locations are accepted. There are no redirects. The editor validates each Smotri Sounds download against its SHA-256 identifier. Search responses are capped at 1 MiB and 50 rows. Files are created exclusively, with failed writes removed. During a preview and for three seconds after it stops, Jarvis accepts only stop commands.
 
+## Smotri Sounds categories
+
+The category menu filters the current search. A new category starts on page one. Switching sources clears the filter. A sound can appear under several topics, with the same download and favorite ID everywhere.
+
+| Filter | IDs |
+| --- | --- |
+| Topic | `memes`, `voices`, `games`, `reactions`, `animals`, `alerts`, `impacts`, `transitions`, `foley`, `atmospheres` |
+| Collection | `ru`, `us`, `uk` (United Kingdom), `bank` (SFX Bank), `originals` (Smotri CC0) |
+| Reset | `all` |
+
+Try “смех кота”, “gato que se ríe” or “猫笑”. Search combines terms, recognizes common misspellings and tries the other English/Russian keyboard layout. Exact titles rank first. The same index serves all interface languages. It uses titles and manually assigned tags and does not analyze speech. Older Smotri Sounds clients can use `#games` or `#games майнкрафт` in the search box.
+
 ## Hosting
 
-The website uses the `site/soundpad.py` router. The default store is `/var/lib/smotri/sounds`, outside the web root. The CLI indexes only operator-selected material that may be distributed individually. Do not mix provider search results into this collection. For a curated folder, run the following command using the website's virtual environment.
+Deploy `site/soundpad.py`, `site/soundpad_search.py`, `site/soundpad_terms.tsv` and `site/soundpad_bank.tsv` together. Restart the service after changing the dictionaries. The default store is `/var/lib/smotri/sounds`, outside the web root. The CLI indexes only operator-selected material that may be distributed individually. Do not mix provider search results into this collection. For a curated folder, run the following command using the website's virtual environment.
 
 ```sh
 python site/soundpad.py /path/to/approved-sounds --credit 'Author or collection' --approved-sha256 /path/to/approved.txt
@@ -32,12 +44,14 @@ python site/soundpad.py /path/to/approved-sounds --credit 'Author or collection'
 
 The allowlist contains one lowercase SHA-256 digest per line. The command replaces the index atomically after verifying the complete set. Add `--originals /path/to/cc0` for separately credited original Smotri CC0 effects. To reuse an approved ZIP in place, pass its absolute path through `--approved-zip` and set `SMOTRI_SOUNDS_ZIP` to the same path for the service. Keep the archive and folder readable by the service. Public requests only resolve indexed digest filenames. Existing pack downloads still require the site's usual grant.
 
+To extend an existing catalog, build into a separate staging store with `--dest`. Back up the live catalog. Merge new rows by digest, preserving previous rows, credits and ZIP member numbers. Each row may include `tags` (up to 24 non-category concept IDs from the dictionaries) and `region` (`ru`, `us` or `uk`). Validate the merged file with `soundpad.read_index(path, revision)`. Install the new digest-named files in `audio/` before atomically replacing `catalog.json`. Check searches, paging and audio hashes after deployment. Restoring the previous catalog restores the old set of accessible files.
+
 Only enable the optional MyInstants relay after approval of the application, branding and attribution by the provider. Store its application token in `MYINSTANTS_API_TOKEN` on the server. With no token the endpoint returns 503 without contacting MyInstants. The supplied single-worker service limits upstream requests to 100 per rolling hour and one per client every seven seconds. No queries or results are saved by the relay. Review [the provider terms](https://www.myinstants.com/en/api_terms_of_service.html) before activation.
 
 ## Commands
 
 - `soundpad.source {source}` accepts `smotri`, `myinstants`, `openverse`, `local` or `favorites`.
-- `soundpad.search {query, source?, page?:1..1000}`
+- `soundpad.search {query, source?, category?, page?:1..1000}` accepts category IDs for Smotri Sounds only. Omit the category to keep the current filter. Use `all` to reset it.
 - `soundpad.favorite {index:1-based, enabled?:bool}` toggles a bookmark when enabled is omitted.
 - `soundpad.preview {index:1-based}` or `{id:string}`
 - `soundpad.stop {}`

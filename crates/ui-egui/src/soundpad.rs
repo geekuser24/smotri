@@ -1,5 +1,6 @@
 //! Sound library browser. Network and preview playback are provided by the desktop host.
 use crate::{FilmcraftApp, dock::PanelKind, i18n};
+mod categories;
 mod library;
 mod panel;
 pub use filmcraft_engine::settings::soundpad::{Sound, Source};
@@ -36,6 +37,7 @@ pub struct SoundPad {
     pub key: String,
     pub results: Vec<Sound>,
     source: Source,
+    category: Option<&'static str>,
     folders: Vec<PathBuf>,
     browsed: bool,
     discard_results: bool,
@@ -49,7 +51,7 @@ pub struct SoundPad {
 }
 impl SoundPad {
     pub fn inspect(&self) -> Value {
-        json!({"source":self.source,"searched":self.searched,"query":self.query,"status":self.status,"busy":self.busy,"downloading":self.downloading,
+        json!({"source":self.source,"category":self.category.unwrap_or("all"),"searched":self.searched,"query":self.query,"status":self.status,"busy":self.busy,"downloading":self.downloading,
                "previewing":self.previewing,"previewIndex":self.active.and_then(|n| n.checked_add(1)),
                "previewId":self.active.and_then(|n| self.results.get(n)).map(|s| &s.id),
                "page":self.page,"next":self.next,"results":self.results})
@@ -298,7 +300,8 @@ mod tests {
         fn save_key(&mut self, _: &str) -> Result<(), String> {
             Ok(())
         }
-        fn search(&mut self, _: Source, _: &str, _: u32, _: &[PathBuf], _: &[Sound]) -> Result<(), String> {
+        fn search(&mut self, source: Source, query: &str, page: u32, _: &[PathBuf], _: &[Sound]) -> Result<(), String> {
+            self.log.borrow_mut().push(format!("{source:?}:{page}:{query}"));
             Ok(())
         }
         fn download(&mut self, _: &Sound, _: PathBuf) -> Result<(), String> {
@@ -369,6 +372,70 @@ mod tests {
         assert!(app.soundpad.busy);
         assert!(command(&mut app, "soundpad.source", json!({"source":"local"})).is_err());
         assert_eq!(app.soundpad.inspect()["source"], "smotri");
+    }
+
+    #[test]
+    fn smotri_filters_are_separate_from_text_and_preserve_paging_and_drafts() {
+        let mut app = test_app();
+        let host = Spy::default();
+        let log = host.log.clone();
+        app.soundpad.host = Some(Box::new(host));
+        let query = "а".repeat(100);
+        command(&mut app, "soundpad.search", json!({"query":query,"category":"voices","page":4})).unwrap();
+        assert_eq!(app.soundpad.inspect()["category"], "voices");
+        assert_eq!(app.soundpad.query, query);
+        assert_eq!(app.soundpad.searched, query);
+        assert_eq!(app.soundpad.page, 1);
+        assert!(command(&mut app, "soundpad.search", json!({"query":"","category":"animals"})).is_err());
+        assert_eq!(app.soundpad.inspect()["category"], "voices");
+        app.soundpad.busy = false;
+        app.soundpad.query = "draft".into();
+        command(&mut app, "soundpad.search", json!({"query":query,"page":2})).unwrap();
+        assert_eq!(app.soundpad.query, "draft");
+        assert_eq!(app.soundpad.searched, query);
+        assert_eq!(app.soundpad.page, 2);
+        app.soundpad.busy = false;
+        command(&mut app, "soundpad.search", json!({"query":"draft","category":"games"})).unwrap();
+        assert_eq!(app.soundpad.query, "draft");
+        assert_eq!(app.soundpad.page, 1);
+        app.soundpad.busy = false;
+        command(&mut app, "soundpad.search", json!({"query":"","category":"memes"})).unwrap();
+        app.soundpad.busy = false;
+        command(&mut app, "soundpad.search", json!({"query":"test","category":"all"})).unwrap();
+        assert_eq!(app.soundpad.inspect()["category"], "all");
+        app.soundpad.busy = false;
+        command(&mut app, "soundpad.search", json!({"query":"test","category":"foley"})).unwrap();
+        app.soundpad.busy = false;
+        command(&mut app, "soundpad.search", json!({"source":"openverse","query":"tap"})).unwrap();
+        assert_eq!(app.soundpad.inspect()["category"], "all");
+        assert_eq!(
+            *log.borrow(),
+            [
+                format!("Smotri:1:#voices {query}"),
+                format!("Smotri:2:#voices {query}"),
+                "Smotri:1:#games draft".into(),
+                "Smotri:1:#memes ".into(),
+                "Smotri:1:test".into(),
+                "Smotri:1:#foley test".into(),
+                "Openverse:1:tap".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_category_does_not_change_provider_or_start_a_query() {
+        let mut app = test_app();
+        let host = Spy::default();
+        let log = host.log.clone();
+        app.soundpad.host = Some(Box::new(host));
+        for category in [json!("memes #games"), json!(null), json!(false), json!("../uk"), json!("unknown"), json!(["foley"]), json!("games\n")] {
+            assert!(command(&mut app, "soundpad.search", json!({"query":"tap","category":category})).is_err());
+        }
+        assert!(command(&mut app, "soundpad.search", json!({"source":"openverse","query":"tap","category":"games"})).is_err());
+        assert!(log.borrow().is_empty());
+        assert_eq!(app.soundpad.source, Source::Smotri);
+        assert_eq!(app.soundpad.inspect()["category"], "all");
+        assert!(!app.soundpad.results.is_empty());
     }
 
     #[test]
@@ -468,7 +535,8 @@ mod tests {
                 })
                 .textures_delta
                 .clear();
-                for id in ["query", "search", "settings", "provider", "stop", "preview.1", "import.1", "source.1", "favorite.1", "previous", "next"] {
+                for id in ["query", "search", "settings", "provider", "category", "stop", "preview.1", "import.1", "source.1", "favorite.1", "previous", "next"]
+                {
                     assert!(app.auto.find(&format!("soundpad.{id}")).is_some(), "missing {id} at {width}");
                 }
                 let mut controls: Vec<egui::Rect> = Vec::new();

@@ -9,6 +9,18 @@ const RELAY: &str = "https://smotri.cc/api/soundpad/myinstants";
 const MYINSTANTS: &str = "https://www.myinstants.com/api/v1/instants/";
 const OPENVERSE: &str = "https://api.openverse.org/v1/audio/";
 
+// Keep the full 100 characters for search text. The control panel prepends
+// a category to Smotri requests only. A typed hashtag works on older clients.
+pub(super) fn split_filter(query: &str) -> (Option<&str>, &str) {
+    let Some(part) = query.strip_prefix('#') else { return (None, query) };
+    let (name, rest) = part.split_once(' ').unwrap_or((part, ""));
+    match name {
+        "memes" | "voices" | "games" | "reactions" | "animals" | "alerts" | "impacts" | "transitions" | "foley" | "atmospheres" | "ru" | "us" | "uk"
+        | "bank" | "originals" => (Some(name), rest.trim()),
+        _ => (None, query),
+    }
+}
+
 fn text(v: &Value, limit: usize) -> Option<String> {
     let s: String = v.as_str()?.trim().chars().filter(|c| !c.is_control()).take(limit).collect();
     (!s.is_empty()).then_some(s)
@@ -103,7 +115,11 @@ pub(super) fn error(e: ureq::Error, source: Source) -> String {
 pub(super) fn search(source: Source, query: &str, page: u32, key: &str) -> Result<(Vec<Sound>, bool), String> {
     let agent = agent();
     let req = match source {
-        Source::Smotri => agent.get(SMOTRI).query("name", query),
+        Source::Smotri => {
+            let (category, text) = split_filter(query);
+            let request = agent.get(SMOTRI).query("name", text);
+            if let Some(name) = category { request.query("category", name) } else { request }
+        }
         Source::MyInstants if key.is_empty() => agent.get(RELAY).query("name", query),
         Source::MyInstants => agent.get(MYINSTANTS).query("name", query).query("format", "json").header("Authorization", format!("Token {key}")),
         Source::Openverse => agent
@@ -130,6 +146,14 @@ pub(super) fn search(source: Source, query: &str, page: u32, key: &str) -> Resul
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn category_is_separate_from_the_public_search_term() {
+        assert_eq!(split_filter("#games смех кота"), (Some("games"), "смех кота"));
+        assert_eq!(split_filter("#animals"), (Some("animals"), ""));
+        assert_eq!(split_filter("#Pencil ALL"), (None, "#Pencil ALL"));
+        assert_eq!(split_filter("#games&url=x t"), (None, "#games&url=x t"));
+    }
+
     #[test]
     fn cc0_only_recognized_preview_cdn_and_pagination() {
         let mut row = json!({"id":"3ea88ccb-48e7-4ed7-b226-f8ec6ea8e28d","creator":"Author","title":"Knock","source":"freesound","filetype":"mp3","license":"cc0","url":"https://cdn.freesound.org/previews/173/173941_3229685-hq.mp3"});

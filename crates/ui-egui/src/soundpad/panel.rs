@@ -1,5 +1,5 @@
 //! SoundPad's controls stay in fixed lanes. Only the results scroll.
-use super::{FilmcraftApp, Source, command, l, library};
+use super::{FilmcraftApp, Source, categories, command, l, library};
 use crate::{
     i18n,
     icons::{self, Icon},
@@ -123,7 +123,9 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut Ui, ready: bool, wait: Option<u64>) 
     }
     let (sub, _) = ui.allocate_exact_size(vec2(w, 23.), Sense::hover());
     let stop = if w >= 350. { 72. } else { icon };
-    let provider = (w - stop - 4.).clamp(20., 164.);
+    let smotri = app.soundpad.source == Source::Smotri;
+    let together = smotri && w >= 255.;
+    let provider = if together { ((w - stop - 8.) * 0.48).min(157.) } else { (w - stop - 4.).clamp(20., 164.) };
     let mut chooser = ui.new_child(UiBuilder::new().max_rect(lane(sub, 0., provider)));
     let current = app.soundpad.source;
     if let Some(source) = chooser.add_enabled_ui(!app.soundpad.busy, |ui| library::picker(app, ui, "soundpad.provider", current)).inner {
@@ -132,11 +134,24 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut Ui, ready: bool, wait: Option<u64>) 
     if button(app, ui, lane(sub, w - stop, stop), "soundpad.stop", l("Стоп", "Stop"), Icon::Square, app.soundpad.previewing) {
         run(app, "soundpad.stop", json!({}));
     }
-    let mut status = if w < 260. && ui.available_height() >= 78. {
-        ui.allocate_exact_size(vec2(w, 18.), Sense::hover()).0
-    } else {
-        lane(sub, provider + 4., (w - provider - stop - 8.).max(0.))
-    };
+    let mut used = provider;
+    if smotri && app.soundpad.source == Source::Smotri && (together || ui.available_height() >= 23.) {
+        let area = if together {
+            let category_width = (w - provider - stop - 8.).min(169.);
+            used += category_width + 4.;
+            lane(sub, provider + 4., category_width)
+        } else {
+            ui.allocate_exact_size(vec2(w, 23.), Sense::hover()).0
+        };
+        let mut row = ui.new_child(UiBuilder::new().max_rect(area));
+        if let Some(id) = row.add_enabled_ui(!app.soundpad.busy, |ui| categories::picker(app, ui)).inner {
+            let params = json!({"query":app.soundpad.query,"category":id});
+            run(app, "soundpad.search", params);
+        }
+    }
+    let remaining = (w - used - stop - 8.).max(0.);
+    let mut status =
+        if remaining < 85. && ui.available_height() >= 78. { ui.allocate_exact_size(vec2(w, 18.), Sense::hover()).0 } else { lane(sub, used + 4., remaining) };
     if (app.soundpad.busy || app.soundpad.downloading) && status.width() >= 40. {
         ui.place(lane(status, 0., 18.), egui::Spinner::new().size(14.));
         status.min.x += 20.;
@@ -146,7 +161,12 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut Ui, ready: bool, wait: Option<u64>) 
     } else if w < 290. && wait.is_some() && !app.soundpad.busy && !app.soundpad.downloading && !app.soundpad.results.is_empty() {
         caption(ui, status, &format!("{} · {label}", i18n::t("Search")), app.tokens.text_dim);
     } else if app.soundpad.status.is_empty() {
-        caption(ui, status, l("Поиск по названию", "Search by name"), app.tokens.text_dim);
+        let hint = if smotri {
+            l("Поиск по названию и тегам", "Search names and tags")
+        } else {
+            l("Поиск по названию", "Search by name")
+        };
+        caption(ui, status, hint, app.tokens.text_dim);
     } else {
         caption(ui, status, &app.soundpad.status, app.tokens.text_dim);
     }

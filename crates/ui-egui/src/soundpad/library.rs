@@ -108,6 +108,7 @@ pub(super) fn sync(app: &mut FilmcraftApp) {
     if switched || (matches!(pad.source, Source::Local | Source::Favorites) && pad.folders != prefs.folders) {
         pad.invalidate();
         if switched {
+            pad.category = None;
             pad.query.clear();
         }
         pad.source = prefs.source;
@@ -146,13 +147,19 @@ pub(super) fn switch(app: &mut FilmcraftApp, params: &Value) -> Result<Value, St
     Ok(json!(source))
 }
 
-fn start(app: &mut FilmcraftApp, query: &str, page: u32) -> Result<(), String> {
+fn start(app: &mut FilmcraftApp, query: &str, page: u32, category: Option<&'static str>) -> Result<(), String> {
     let prefs = &app.session.prefs.soundpad;
     let pad = &mut app.soundpad;
     pad.browsed = true;
-    pad.host.as_mut().ok_or("SoundPad requires desktop app")?.search(pad.source, query, page, &prefs.folders, &prefs.favorites)?;
+    // Encode only at the host boundary. Neither pagination nor Jarvis should re-apply a prefix.
+    let wire = match (pad.source, category) {
+        (Source::Smotri, Some(id)) => format!("#{id} {query}"),
+        _ => query.to_owned(),
+    };
+    pad.host.as_mut().ok_or("SoundPad requires desktop app")?.search(pad.source, &wire, page, &prefs.folders, &prefs.favorites)?;
     pad.stop_preview();
     pad.next = false;
+    pad.category = category;
     pad.query = query.into();
     pad.searched = query.into();
     pad.page = page;
@@ -172,7 +179,7 @@ pub(super) fn browse_on_show(app: &mut FilmcraftApp) {
         && browseable(pad.source)
         && pad.query.trim().is_empty()
         && (pad.source != Source::Local || !pad.folders.is_empty())
-        && let Err(e) = start(app, "", 1)
+        && let Err(e) = start(app, "", 1, None)
     {
         app.soundpad.status = e;
     }
@@ -187,8 +194,22 @@ pub(super) fn search(app: &mut FilmcraftApp, params: &Value) -> Result<Value, St
         .filter(|s| browseable(source) || !s.is_empty())
         .ok_or(l("Проверьте запрос, максимум 100 символов", "Check the query, up to 100 characters"))?;
     let page = params.get("page").map(|v| v.as_u64().filter(|n| (1..=1000).contains(n))).unwrap_or(Some(1)).ok_or("invalid page")?;
+    let switched = app.soundpad.source != source;
+    let category = match params.get("category") {
+        Some(value) => super::categories::parse(value)?,
+        None if switched => None,
+        None => app.soundpad.category,
+    };
+    if category.is_some() && source != Source::Smotri {
+        return Err("Categories apply only to Smotri Sounds".into());
+    }
+    let reset = switched || category != app.soundpad.category;
+    let draft = (!reset && params.get("page").is_some() && q == app.soundpad.searched).then(|| app.soundpad.query.clone());
     select(app, source)?;
-    start(app, q, page as u32)?;
+    start(app, q, if reset { 1 } else { page as u32 }, category)?;
+    if let Some(text) = draft {
+        app.soundpad.query = text;
+    }
     if !super::visible(app) {
         app.show_panel(PanelKind::SoundPad);
     }
@@ -223,7 +244,7 @@ pub(super) fn favorite(app: &mut FilmcraftApp, sound: &Sound, params: &Value) ->
         let page = app.soundpad.page.saturating_sub(u32::from(last)).max(1);
         let q = app.soundpad.searched.clone();
         app.soundpad.invalidate();
-        start(app, &q, page)?;
+        start(app, &q, page, None)?;
     }
     Ok(json!(on))
 }

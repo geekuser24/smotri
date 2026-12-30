@@ -96,7 +96,8 @@ fn fixture_gif() -> Vec<u8> {
     bytes
 }
 
-struct Unconfigured;
+#[derive(Default)]
+struct Unconfigured(Option<soundpad::Event>);
 impl soundpad::Host for Unconfigured {
     fn configured(&self) -> bool {
         false
@@ -104,8 +105,10 @@ impl soundpad::Host for Unconfigured {
     fn save_key(&mut self, _: &str) -> Result<(), String> {
         unreachable!()
     }
-    fn search(&mut self, _: soundpad::Source, _: &str, _: u32, _: &[PathBuf], _: &[soundpad::Sound]) -> Result<(), String> {
-        panic!("unexpected API call without a user query")
+    fn search(&mut self, source: soundpad::Source, query: &str, page: u32, _: &[PathBuf], _: &[soundpad::Sound]) -> Result<(), String> {
+        assert_eq!((source, query, page), (soundpad::Source::Smotri, "#impacts Удар", 1));
+        self.0 = Some(soundpad::Event::Results(Ok((Vec::new(), false))));
+        Ok(())
     }
     fn download(&mut self, _: &soundpad::Sound, _: PathBuf) -> Result<(), String> {
         unreachable!()
@@ -115,7 +118,7 @@ impl soundpad::Host for Unconfigured {
     }
     fn stop(&mut self) {}
     fn poll(&mut self) -> Option<soundpad::Event> {
-        None
+        self.0.take()
     }
 }
 
@@ -232,11 +235,18 @@ fn downloader_gif_and_sound_controls() {
     h.state_mut().ui.keys.maximized = Some(PanelKind::SoundPad);
     frames(&mut h, 6);
     shot(&mut h, "sounds");
+    h.state_mut().soundpad.host = Some(Box::new(Unconfigured::default()));
+    click(&mut h, "soundpad.category");
+    shot(&mut h, "categories");
+    click(&mut h, "soundpad.category.impacts");
+    assert_eq!(h.state().soundpad.inspect()["category"], "impacts");
+    assert_eq!(h.state().soundpad.query, "Удар");
     click(&mut h, "soundpad.provider");
     click(&mut h, "soundpad.provider.myinstants");
     assert_eq!(h.state().soundpad.inspect()["source"], "myinstants");
     h.state_mut().soundpad.query = "Удар".into();
-    h.state_mut().soundpad.host = Some(Box::new(Unconfigured));
+    assert!(h.state().auto.find("soundpad.category").is_none());
+    assert_eq!(h.state().soundpad.inspect()["category"], "all");
     let (url_tx, url_rx) = channel();
     h.state_mut().hooks.open_url = Some(Box::new(move |url| {
         url_tx.send(url.to_string()).unwrap();

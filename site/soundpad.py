@@ -18,11 +18,11 @@ import stat
 import tempfile
 import threading
 import time
-import unicodedata
 import zipfile
 import zlib
 
 import httpx
+import soundpad_search
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
@@ -45,34 +45,6 @@ def clean(value, size):
     if not isinstance(value, str) or not 1 <= len(value) <= size or not value.isprintable():
         raise ValueError('Invalid text')
     return value
-
-
-def normalize(text):
-    return ' '.join(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text).casefold()))
-
-
-# Keep titles as provided by the author. Russian and English keywords also
-# match common SFX Bank folder names, including compound searches.
-ALIASES = {
-    'whoosh': 'свист вжух пролёт пролет взмах', 'slicers': 'срез нарезка взмах',
-    'hits': 'удар удары импакт', 'punch': 'удар кулак', 'impact': 'удар импакт',
-    'camera': 'камера фотоаппарат', 'shutter': 'затвор', 'keyboard': 'клавиатура клавиши печать',
-    'cash': 'деньги касса монеты', 'glass': 'стекло', 'paper': 'бумага лист',
-    'glitch': 'глитч помехи', 'noise': 'шум', 'flash': 'вспышка', 'fire': 'огонь',
-    'burn': 'огонь горение', 'lighter': 'зажигалка', 'atmosphere': 'атмосфера фон',
-    'pencil': 'карандаш', 'marker': 'маркер', 'rise': 'нарастание райзер',
-    'phone': 'телефон звонок', 'sms': 'смс уведомление', 'radio': 'радио',
-    'gun': 'выстрел оружие', 'zoom': 'зум приближение', 'vinyl': 'винил пластинка',
-    'vhs': 'кассета пленка плёнка', 'pop': 'поп хлопок', 'slide': 'слайд переход',
-    'slow motion': 'замедление слоумо', 'crackle': 'треск', 'clothes': 'одежда',
-    'spin': 'вращение', 'projector': 'проектор', 'sizzle': 'шипение',
-}
-
-
-def searchable(title, credit):
-    text = normalize(title)
-    related = ' '.join(tags for word, tags in ALIASES.items() if word in text)
-    return ' '.join((text, normalize(credit), related))
 
 
 def valid_name(value, empty=False):
@@ -99,6 +71,7 @@ def read_index(path, revision):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_FILES:
         raise ValueError('Invalid catalog')
     catalog = {}
+    index = soundpad_search.Index()
     for entry in rows:
         if not isinstance(entry, dict):
             raise ValueError('Invalid sound')
@@ -112,8 +85,12 @@ def read_index(path, revision):
         member = entry.get('member')
         if member is not None and (type(member) is not int or not 0 <= member < MAX_FILES):
             raise ValueError('Invalid member')
-        catalog[filename] = (searchable(title, credit), dict(id=key, title=title, url=BASE + filename, credit=credit), member)
-    return catalog
+        if filename in catalog:
+            raise ValueError('Duplicate sound')
+        index.add(filename, title, credit, entry.get('tags', []), entry.get('region', ''))
+        catalog[filename] = (dict(id=key, title=title, url=BASE + filename, credit=credit), member)
+    index.finish()
+    return catalog, index
 
 
 def current_index():
@@ -129,14 +106,22 @@ def current_index():
 
 
 @router.get('/smotri')
-def search(name: str = Query('', max_length=100), page: int = Query(1, ge=1, le=1000)):
+def search(name: str = Query('', max_length=100), page: int = Query(1, ge=1, le=1000),
+           category: str = Query('', max_length=24)):
     name = valid_name(name, empty=True)
-    words = normalize(name).split()
-    if name and not words:
-        return {'results': [], 'next': False}
+    if not category and name.startswith('#'):
+        folder, _, query = name[1:].partition(' ')
+        if folder.lower() in soundpad_search.CATEGORIES:
+            category, name = folder.lower(), query.strip()
+    if category == 'all':
+        category = ''
+    if category and category not in soundpad_search.CATEGORIES:
+        raise HTTPException(400, 'Unknown category')
+    catalog, index = current_index()
+    matches = index.search(name, category)
     start = (page - 1) * PAGE_SIZE
-    matches = [row for title, row, _ in current_index().values() if all(token in title for token in words)]
-    return {'results': matches[start:start + PAGE_SIZE], 'next': len(matches) > start + PAGE_SIZE}
+    return {'results': [catalog[key][0] for key in matches[start:start + PAGE_SIZE]],
+            'next': len(matches) > start + PAGE_SIZE}
 
 
 def archive_info(item):
@@ -216,19 +201,19 @@ def open_audio(filename):
 
 @router.get('/audio/{filename}')
 def audio(filename: str):
-    entry = current_index().get(filename)
+    entry = current_index()[0].get(filename)
     if entry is None:
         raise HTTPException(404, 'Sound not found')
     with ExitStack() as stack:
         try:
-            if entry[2] is None:
+            if entry[1] is None:
                 stream, size = open_audio(filename)
                 stack.callback(stream.close)
             else:
                 if not ZIP_LIMIT.acquire(blocking=False):
                     raise HTTPException(503, 'Sound library busy')
                 try:
-                    stream, size = open_member(stack, filename, entry[2])
+                    stream, size = open_member(stack, filename, entry[1])
                 finally:
                     ZIP_LIMIT.release()
         except ZIP_ERRORS:

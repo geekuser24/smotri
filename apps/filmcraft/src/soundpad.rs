@@ -297,7 +297,9 @@ impl Host for NativeSoundPad {
         if self.search.is_some() {
             return Err("Search already running".into());
         }
-        if query.chars().count() > 100
+        let term = if source == Source::Smotri { providers::split_filter(query).1 } else { query };
+        if query.len() > 420
+            || term.chars().count() > 100
             || query.chars().any(char::is_control)
             || !(1..=1000).contains(&page)
             || (matches!(source, Source::MyInstants | Source::Openverse) && query.trim().is_empty())
