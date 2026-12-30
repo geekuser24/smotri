@@ -1,5 +1,5 @@
 //! SoundPad's controls stay in fixed lanes. Only the results scroll.
-use super::{FilmcraftApp, command, l};
+use super::{FilmcraftApp, Source, command, l, library};
 use crate::{
     i18n,
     icons::{self, Icon},
@@ -106,18 +106,11 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut Ui, ready: bool, wait: Option<u64>) 
     app.auto.add_response("soundpad.query", &r, "Search sounds");
     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let label = wait.map_or_else(|| i18n::t("Search").to_string(), |s| format!("{s} {}", l("с", "s")));
-    let setup = app.soundpad.host.as_ref().is_some_and(|host| !host.configured()) && app.soundpad.results.is_empty();
-    let can_search = ready && !app.soundpad.query.trim().is_empty();
+    let can_search = ready && (library::browseable(app.soundpad.source) || !app.soundpad.query.trim().is_empty());
     let clicked = button(app, ui, lane(row, entry.width() + 4., search), "soundpad.search", &label, Icon::Search, can_search);
     if clicked || (enter && can_search) {
-        if setup {
-            if let Err(e) = crate::panels::settings::open(app, "soundpad") {
-                app.soundpad.status = e;
-            }
-        } else {
-            let params = json!({"query":app.soundpad.query});
-            run(app, "soundpad.search", params);
-        }
+        let params = json!({"query":app.soundpad.query});
+        run(app, "soundpad.search", params);
     }
     if button(app, ui, lane(row, w - icon, icon), "soundpad.settings", i18n::t("Settings"), Icon::Gear, true)
         && let Err(e) = crate::panels::settings::open(app, "soundpad")
@@ -129,21 +122,21 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut Ui, ready: bool, wait: Option<u64>) 
         return;
     }
     let (sub, _) = ui.allocate_exact_size(vec2(w, 23.), Sense::hover());
-    let provider = if w >= 380. {
-        180.
-    } else if w >= 270. {
-        98.
-    } else {
-        icon
-    };
-    if button(app, ui, lane(sub, 0., provider), "soundpad.provider", "Powered by Myinstants", Icon::Globe, true) {
-        crate::links::open(app, ui.ctx(), "https://www.myinstants.com/");
-    }
     let stop = if w >= 350. { 72. } else { icon };
+    let provider = (w - stop - 4.).clamp(20., 164.);
+    let mut chooser = ui.new_child(UiBuilder::new().max_rect(lane(sub, 0., provider)));
+    let current = app.soundpad.source;
+    if let Some(source) = chooser.add_enabled_ui(!app.soundpad.busy, |ui| library::picker(app, ui, "soundpad.provider", current)).inner {
+        run(app, "soundpad.source", json!({"source":source}));
+    }
     if button(app, ui, lane(sub, w - stop, stop), "soundpad.stop", l("Стоп", "Stop"), Icon::Square, app.soundpad.previewing) {
         run(app, "soundpad.stop", json!({}));
     }
-    let mut status = lane(sub, provider + 4., w - provider - stop - 8.);
+    let mut status = if w < 260. && ui.available_height() >= 78. {
+        ui.allocate_exact_size(vec2(w, 18.), Sense::hover()).0
+    } else {
+        lane(sub, provider + 4., (w - provider - stop - 8.).max(0.))
+    };
     if (app.soundpad.busy || app.soundpad.downloading) && status.width() >= 40. {
         ui.place(lane(status, 0., 18.), egui::Spinner::new().size(14.));
         status.min.x += 20.;
@@ -153,9 +146,18 @@ fn toolbar(app: &mut FilmcraftApp, ui: &mut Ui, ready: bool, wait: Option<u64>) 
     } else if w < 290. && wait.is_some() && !app.soundpad.busy && !app.soundpad.downloading && !app.soundpad.results.is_empty() {
         caption(ui, status, &format!("{} · {label}", i18n::t("Search")), app.tokens.text_dim);
     } else if app.soundpad.status.is_empty() {
-        caption(ui, status, if provider < 98. { "MyInstants" } else { l("Поиск по названию", "Search by name") }, app.tokens.text_dim);
+        caption(ui, status, l("Поиск по названию", "Search by name"), app.tokens.text_dim);
     } else {
         caption(ui, status, &app.soundpad.status, app.tokens.text_dim);
+    }
+    if app.soundpad.source == Source::MyInstants && ui.available_height() >= 22. {
+        let relay = app.soundpad.host.as_ref().is_some_and(|h| !h.configured());
+        let credit = if relay { "Powered by Myinstants · smotri.cc" } else { "Powered by Myinstants" };
+        let r = ui.add(egui::Label::new(egui::RichText::new(credit).size(12.).color(app.tokens.accent)).truncate().sense(Sense::click())).on_hover_text(credit);
+        app.auto.add_response("soundpad.myinstants", &r, credit);
+        if r.clicked() {
+            crate::links::open(app, ui.ctx(), "https://www.myinstants.com/");
+        }
     }
 }
 
@@ -167,22 +169,32 @@ fn result_row(app: &mut FilmcraftApp, ui: &mut Ui, row: Rect, index: usize, comp
     ui.painter().rect_filled(row, t.radius, if active { t.row_selected } else { t.row_alt });
     let inner = row.shrink(4.);
     let w = inner.width();
-    let control = (w / 3. - 3.).min(28.);
-    let import = if w >= 340. { 94. } else { control };
-    let (title, play, save, source) = if compact {
-        let title = Rect::from_min_size(inner.min, vec2(w, 20.));
-        let controls = Rect::from_min_max(pos2(inner.left(), title.bottom() + 2.), inner.max);
-        let unit = (w - 8.) / 3.;
-        (title, lane(controls, 0., unit), lane(controls, unit + 4., unit), lane(controls, 2. * unit + 8., unit))
+    let info = if sound.credit.is_empty() { library::label(sound.source) } else { &sound.credit };
+    let star = sound.source != Source::MyInstants;
+    let source_label =
+        if sound.source == Source::Local { l("Скопировать путь к файлу", "Copy file path") } else { l("Источник", "Source") };
+    let marked = app.session.prefs.soundpad.favorites.iter().any(|saved| library::matches(saved, sound));
+    let buttons = if star { 4. } else { 3. };
+    let control = 28.;
+    let import = if w >= 365. { 94. } else { control };
+    let (title, controls) = if compact {
+        let title = Rect::from_min_size(inner.min, vec2(w, 36.));
+        (title, Rect::from_min_max(pos2(inner.left(), title.bottom() + 2.), inner.max))
     } else {
-        (
-            lane(inner, control + 4., w - 2. * control - import - 12.),
-            lane(inner, 0., control),
-            lane(inner, w - control - import - 4., import),
-            lane(inner, w - control, control),
-        )
+        (lane(inner, control + 4., w - (buttons - 1.) * control - import - 4. * (buttons - 1.)), inner)
     };
-    caption(ui, title, &format!("{number}. {}", sound.title), t.text);
+    let control = if compact { ((w - 4. * (buttons - 1.)) / buttons).max(0.) } else { control };
+    let import = if compact { control } else { import };
+    let play = lane(controls, 0., control);
+    let source = lane(controls, w - control, control);
+    let save = lane(controls, w - control - import - 4., import);
+    let favorite = lane(controls, w - 2. * control - import - 8., control);
+    let mut name = title;
+    name.max.y = title.top() + 19.;
+    caption(ui, name, &format!("{number}. {}", sound.title), t.text);
+    let mut credit = title;
+    credit.min.y = name.bottom();
+    caption(ui, credit, info, t.text_dim);
     let (icon, label) = if active { (Icon::Square, l("Стоп", "Stop")) } else { (Icon::Play, l("Слушать", "Listen")) };
     if button(app, ui, play, &format!("soundpad.preview.{number}"), label, icon, true) {
         run(app, if active { "soundpad.stop" } else { "soundpad.preview" }, json!({"index":number}));
@@ -190,11 +202,31 @@ fn result_row(app: &mut FilmcraftApp, ui: &mut Ui, row: Rect, index: usize, comp
     if button(app, ui, save, &format!("soundpad.import.{number}"), i18n::t("Import"), Icon::Import, !app.soundpad.downloading) {
         run(app, "soundpad.import", json!({"index":number}));
     }
-    if button(app, ui, source, &format!("soundpad.source.{number}"), l("Источник", "Source"), Icon::Link, true)
+    if button(app, ui, source, &format!("soundpad.source.{number}"), source_label, Icon::Link, true)
         && let Some(sound) = app.soundpad.results.get(index)
     {
-        let link = format!("https://www.myinstants.com/en/instant/{}/", sound.id);
+        let link = match sound.source {
+            Source::Smotri => "https://smotri.cc/".to_owned(),
+            Source::MyInstants => format!("https://www.myinstants.com/en/instant/{}/", sound.id),
+            Source::Openverse if sound.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') => format!("https://openverse.org/audio/{}/", sound.id),
+            Source::Local => {
+                ui.ctx().copy_text(sound.url.clone());
+                app.soundpad.status = l("Путь к файлу скопирован", "File path copied").into();
+                return;
+            }
+            _ => return,
+        };
         crate::links::open(app, ui.ctx(), &link);
+    }
+    if star {
+        let label = if marked { l("Убрать из избранного", "Remove from favorites") } else { l("В избранное", "Add to favorites") };
+        let clicked = button(app, ui, favorite, &format!("soundpad.favorite.{number}"), label, Icon::Star, true);
+        if marked {
+            ui.painter().rect_stroke(favorite, t.radius_sm, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+        }
+        if clicked {
+            run(app, "soundpad.favorite", json!({"index":number}));
+        }
     }
 }
 
@@ -221,7 +253,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
     let mut ui = ui.new_child(UiBuilder::new().max_rect(frame).layout(egui::Layout::top_down(Align::Min)));
     ui.set_clip_rect(ui.clip_rect().intersect(frame));
     ui.spacing_mut().item_spacing = vec2(4., 4.);
-    let wait = app.soundpad.host.as_ref().and_then(|h| h.search_wait()).map(|d| d.as_secs().saturating_add(1));
+    library::browse_on_show(app);
+    let wait =
+        app.soundpad.host.as_ref().filter(|_| app.soundpad.source == Source::MyInstants).and_then(|h| h.search_wait()).map(|d| d.as_secs().saturating_add(1));
     if wait.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -237,16 +271,35 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
         body.max.y = footer.top() - 4.;
     }
     if app.soundpad.results.is_empty() {
-        if app.soundpad.host.as_ref().is_some_and(|host| !host.configured()) {
-            let w = body.width().min(284.);
-            let area = Rect::from_center_size(body.center(), vec2(w, body.height().min(86.)));
-            let row = |top: f32| Rect::from_min_size(area.min + vec2(0., top), vec2(w, 24.));
-            if area.height() >= 84. {
-                caption(&mut ui, row(0.), l("Для поиска нужен токен MyInstants", "Search requires a MyInstants token"), app.tokens.text_dim);
+        if app.soundpad.busy {
+            return;
+        }
+        if app.soundpad.source == Source::Local && app.soundpad.folders.is_empty() {
+            let r = Rect::from_center_size(body.center(), vec2(body.width().min(250.), 25.));
+            if button(app, &mut ui, r, "soundpad.folders", l("Подключить папку", "Connect a folder"), Icon::Folder, true)
+                && let Err(e) = crate::panels::settings::open(app, "soundpad")
+            {
+                app.soundpad.status = e;
             }
-            let top = if area.height() >= 84. { 30. } else { 0. };
+        } else if app.soundpad.source == Source::MyInstants && app.soundpad.host.as_ref().is_some_and(|host| !host.configured()) {
+            let w = body.width().min(410.);
+            let area = Rect::from_center_size(body.center(), vec2(w, body.height().min(116.)));
+            let row = |top: f32| Rect::from_min_size(area.min + vec2(0., top), vec2(w, 24.));
+            let top = if area.height() >= 116. && !app.soundpad.status.is_empty() {
+                let box_rect = Rect::from_min_size(area.min, vec2(w, 56.));
+                let mut note = ui.new_child(UiBuilder::new().max_rect(box_rect));
+                note.set_clip_rect(note.clip_rect().intersect(box_rect));
+                note.add(egui::Label::new(RichText::new(&app.soundpad.status).size(12.).color(app.tokens.text_dim)).halign(Align::Center).wrap())
+                    .on_hover_text(&app.soundpad.status);
+                62.
+            } else if area.height() >= 84. {
+                caption(&mut ui, row(0.), l("Поиск через smotri.cc → MyInstants", "Search via smotri.cc → MyInstants"), app.tokens.text_dim);
+                30.
+            } else {
+                0.
+            };
             if area.height() >= 24.
-                && button(app, &mut ui, row(top), "soundpad.configure", l("Подключить MyInstants", "Connect MyInstants"), Icon::Gear, true)
+                && button(app, &mut ui, row(top), "soundpad.configure", l("Указать личный токен", "Use personal token"), Icon::Gear, true)
                 && let Err(e) = crate::panels::settings::open(app, "soundpad")
             {
                 app.soundpad.status = e;
@@ -265,13 +318,20 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut Ui, rect: Rect) {
                 let url = website_search(&app.soundpad.query);
                 crate::links::open(app, ui.ctx(), &url);
             }
-        } else if app.soundpad.status.is_empty() {
-            caption(&mut ui, body, l("Введите название звука", "Type a sound name"), app.tokens.text_dim);
+        } else {
+            let hint = if app.soundpad.source == Source::Favorites && app.session.prefs.soundpad.favorites.is_empty() {
+                l("Нажмите звезду рядом со звуком", "Click the star beside a sound")
+            } else if app.soundpad.status.is_empty() {
+                l("Введите название звука", "Type a sound name")
+            } else {
+                &app.soundpad.status
+            };
+            caption(&mut ui, body, hint, app.tokens.text_dim);
         }
         return;
     }
-    let compact = body.width() < 226.;
-    let height = if compact { 56. } else { 36. };
+    let compact = body.width() < 245.;
+    let height = if compact { 72. } else { 46. };
     let mut scroll = egui::ScrollArea::vertical().id_salt("soundpad.results").auto_shrink([false, false]).min_scrolled_height(0.);
     if std::mem::take(&mut app.soundpad.reset_scroll) {
         scroll = scroll.vertical_scroll_offset(0.);

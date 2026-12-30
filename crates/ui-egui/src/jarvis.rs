@@ -998,7 +998,7 @@ pub fn shared_key_ui(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod soundpad_voice_tests {
     use super::*;
-    use crate::soundpad::{Event as SoundEvent, Host, Sound};
+    use crate::soundpad::{Event as SoundEvent, Host, Sound, Source};
     use std::{
         path::PathBuf,
         sync::{Arc, Mutex},
@@ -1011,7 +1011,7 @@ mod soundpad_voice_tests {
         fn save_key(&mut self, _: &str) -> Result<(), String> {
             Ok(())
         }
-        fn search(&mut self, q: &str, _: u32) -> Result<(), String> {
+        fn search(&mut self, _: Source, q: &str, _: u32, _: &[PathBuf], _: &[Sound]) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("search:{q}"));
             Ok(())
         }
@@ -1037,7 +1037,8 @@ mod soundpad_voice_tests {
         app.soundpad.host = Some(Box::new(HostSpy(log.clone())));
         let ctx = egui::Context::default();
         execute(&mut app, &ctx, &parse("можешь пожалуйста найти звук удар").unwrap()).unwrap();
-        app.soundpad.results = vec![Sound { id: "a".into(), title: "A".into(), url: "https://www.myinstants.com/media/sounds/a.mp3".into() }];
+        app.soundpad.results =
+            vec![Sound { id: "a".into(), title: "A".into(), url: "https://smotri.cc/sounds/a.mp3".into(), source: Source::Smotri, credit: String::new() }];
         execute(&mut app, &ctx, &parse("прослушай звук первый").unwrap()).unwrap();
         execute(&mut app, &ctx, &parse("импортируй звук 1 в проект").unwrap()).unwrap();
         assert_eq!(*log.lock().unwrap(), vec!["search:удар", "preview:a", "import:a"]);

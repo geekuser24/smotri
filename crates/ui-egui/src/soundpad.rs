@@ -1,15 +1,11 @@
-//! MyInstants browser. Network and preview playback are provided by the desktop host.
+//! Sound library browser. Network and preview playback are provided by the desktop host.
 use crate::{FilmcraftApp, dock::PanelKind, i18n};
+mod library;
 mod panel;
+pub use filmcraft_engine::settings::soundpad::{Sound, Source};
 pub use panel::show;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
-#[derive(Clone, serde::Serialize)]
-pub struct Sound {
-    pub id: String,
-    pub title: String,
-    pub url: String,
-}
 pub enum Event {
     Results(Result<(Vec<Sound>, bool), String>),
     Downloaded(Result<PathBuf, String>),
@@ -21,7 +17,7 @@ pub trait Host {
     fn search_wait(&self) -> Option<std::time::Duration> {
         None
     }
-    fn search(&mut self, query: &str, page: u32) -> Result<(), String>;
+    fn search(&mut self, source: Source, query: &str, page: u32, folders: &[PathBuf], favorites: &[Sound]) -> Result<(), String>;
     fn download(&mut self, sound: &Sound, folder: PathBuf) -> Result<(), String>;
     /// Replace the previous request, suppressing its eventual completion (including errors).
     fn preview(&mut self, sound: &Sound) -> Result<(), String>;
@@ -39,6 +35,10 @@ pub struct SoundPad {
     pub preview_tail: Option<web_time::Instant>,
     pub key: String,
     pub results: Vec<Sound>,
+    source: Source,
+    folders: Vec<PathBuf>,
+    browsed: bool,
+    discard_results: bool,
     active: Option<usize>,
     reset_scroll: bool,
     page: u32,
@@ -49,7 +49,7 @@ pub struct SoundPad {
 }
 impl SoundPad {
     pub fn inspect(&self) -> Value {
-        json!({"query":self.query,"status":self.status,"busy":self.busy,"downloading":self.downloading,
+        json!({"source":self.source,"searched":self.searched,"query":self.query,"status":self.status,"busy":self.busy,"downloading":self.downloading,
                "previewing":self.previewing,"previewIndex":self.active.and_then(|n| n.checked_add(1)),
                "previewId":self.active.and_then(|n| self.results.get(n)).map(|s| &s.id),
                "page":self.page,"next":self.next,"results":self.results})
@@ -80,44 +80,34 @@ fn l(ru: &'static str, en: &'static str) -> &'static str {
     if i18n::current() == i18n::Language::Ru { ru } else { en }
 }
 pub fn command(app: &mut FilmcraftApp, id: &str, p: Value) -> Result<Value, String> {
+    library::sync(app);
     match id {
         "soundpad.inspect" => Ok(app.soundpad.inspect()),
         "soundpad.stop" => {
             app.soundpad.stop_preview();
             Ok(Value::Null)
         }
-        "soundpad.search" => {
-            if app.soundpad.busy {
-                return Err(l("Дождись завершения поиска", "Wait for the search to finish").into());
-            }
-            let q = p["query"]
-                .as_str()
-                .filter(|s| s.len() <= 400 && s.chars().count() <= 100)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or(l("Введите от 1 до 100 символов", "query: 1–100 characters required"))?;
-            let page = p.get("page").map(|v| v.as_u64().filter(|n| (1..=1000).contains(n))).unwrap_or(Some(1)).ok_or("invalid page")? as u32;
-            app.soundpad.host.as_mut().ok_or("SoundPad requires desktop app")?.search(q, page)?;
-            app.soundpad.stop_preview();
-            app.soundpad.next = false;
-            app.soundpad.query = q.into();
-            app.soundpad.searched = q.into();
-            app.soundpad.page = page;
-            app.soundpad.busy = true;
-            app.soundpad.results.clear();
-            app.soundpad.status = l("Поиск…", "Searching…").into();
-            app.show_panel(PanelKind::SoundPad);
-            Ok(Value::Null)
-        }
-        "soundpad.preview" | "soundpad.import" => {
+        "soundpad.source" => library::switch(app, &p),
+        "soundpad.search" => library::search(app, &p),
+        "soundpad.favorite" | "soundpad.preview" | "soundpad.import" => {
             let index = match (p.get("index"), p.get("id")) {
                 (Some(index), None) => index.as_u64().and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1)),
-                (None, Some(Value::String(id))) => app.soundpad.results.iter().position(|s| &s.id == id),
+                (None, Some(Value::String(id))) => {
+                    let mut matches = app.soundpad.results.iter().enumerate().filter(|(_, s)| &s.id == id);
+                    let first = matches.next().map(|(index, _)| index);
+                    if matches.next().is_some() {
+                        return Err("Ambiguous sound ID, use the result number".into());
+                    }
+                    first
+                }
                 _ => None,
             };
             let (index, sound) = index
                 .and_then(|n| app.soundpad.results.get(n).cloned().map(|sound| (n, sound)))
                 .ok_or(l("Выберите звук из текущих результатов поиска", "Choose a sound from the current search"))?;
+            if id == "soundpad.favorite" {
+                return library::favorite(app, &sound, &p);
+            }
             if id == "soundpad.preview" {
                 app.soundpad.stop_preview();
                 app.soundpad.host.as_mut().ok_or("SoundPad requires desktop app")?.preview(&sound)?;
@@ -184,6 +174,7 @@ fn visible(app: &FilmcraftApp) -> bool {
         }
 }
 pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    library::sync(app);
     if app.soundpad.previewing && (!visible(app) || app.playback.playing || app.source_playback.clock.playing) {
         app.soundpad.stop_preview();
     }
@@ -195,6 +186,9 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
         match event {
             Event::Results(r) => {
                 app.soundpad.busy = false;
+                if std::mem::take(&mut app.soundpad.discard_results) {
+                    continue;
+                }
                 match r {
                     Ok((rows, next)) => {
                         app.soundpad.status = if rows.is_empty() {
@@ -256,7 +250,7 @@ pub fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 }
 pub fn settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value) {
-    ui.heading("SoundPad · MyInstants");
+    ui.heading("SoundPad");
     let mut on = values.pointer("/soundpad/addToTimeline").and_then(Value::as_bool).unwrap_or(true);
     let r = ui.checkbox(&mut on, l("Сразу добавлять на таймлайн", "Add to timeline after import"));
     app.auto.add_response("settings.soundpad.addToTimeline", &r, "Add to timeline");
@@ -270,15 +264,17 @@ pub fn settings(app: &mut FilmcraftApp, ui: &mut egui::Ui, values: &mut Value) {
         "At the playhead on a free audio track, creating one if needed. When disabled, import into Project only.",
     ));
     ui.separator();
-    ui.label(l("API-токен MyInstants для поиска", "MyInstants API token for search"));
+    library::settings(app, ui, values);
+    ui.separator();
+    ui.label(l("Личный токен MyInstants (необязательно)", "Personal MyInstants token (optional)"));
     if app.soundpad.host.as_ref().is_some_and(|h| h.configured()) {
         ui.label(l("Токен сохранён", "Token configured"));
     }
     let r = ui.add(egui::TextEdit::singleline(&mut app.soundpad.key).password(true).char_limit(256));
     app.auto.add_response("soundpad.apiKey", &r, "MyInstants API token");
     ui.small(l(
-        "Нажмите ОК, чтобы сохранить токен. Поисковые запросы отправляются в MyInstants. Без токена можно открыть поиск на сайте.",
-        "Press OK to save the token. Search sends queries to MyInstants. Without a token you can open the website search.",
+        "С токеном поиск идёт напрямую в MyInstants. Без него запрос передаётся через smotri.cc, когда доступ сервера подключён.",
+        "A personal token sends searches directly to MyInstants. Otherwise queries go via smotri.cc when the relay is available.",
     ));
     let link = ui.link(l("Как получить токен MyInstants", "How to get a MyInstants token"));
     app.auto.add_response("soundpad.tokenHelp", &link, "MyInstants token help");
@@ -302,7 +298,7 @@ mod tests {
         fn save_key(&mut self, _: &str) -> Result<(), String> {
             Ok(())
         }
-        fn search(&mut self, _: &str, _: u32) -> Result<(), String> {
+        fn search(&mut self, _: Source, _: &str, _: u32, _: &[PathBuf], _: &[Sound]) -> Result<(), String> {
             Ok(())
         }
         fn download(&mut self, _: &Sound, _: PathBuf) -> Result<(), String> {
@@ -322,7 +318,15 @@ mod tests {
 
     fn test_app() -> FilmcraftApp {
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
-        app.soundpad.results = (1..=12).map(|i| Sound { id: format!("sound-{i}"), title: "Тест".repeat(50), url: String::new() }).collect();
+        app.soundpad.results = (1..=12)
+            .map(|i| Sound {
+                id: format!("sound-{i}"),
+                title: "Тест".repeat(50),
+                url: format!("https://smotri.cc/sounds/{i}.mp3"),
+                source: Source::Smotri,
+                credit: String::new(),
+            })
+            .collect();
         app
     }
 
@@ -347,6 +351,54 @@ mod tests {
         assert!(app.soundpad.preview_tail.is_some());
     }
 
+    #[test]
+    fn switch_provider_stops_audio_clears_rows_and_does_not_send_a_local_query_to_another_service() {
+        let mut app = test_app();
+        let host = Spy::default();
+        let log = host.log.clone();
+        app.soundpad.host = Some(Box::new(host));
+        app.soundpad.query = "private".into();
+        command(&mut app, "soundpad.preview", json!({"index":1})).unwrap();
+        command(&mut app, "soundpad.source", json!({"source":"openverse"})).unwrap();
+        assert_eq!(*log.borrow(), ["sound-1", "stop"]);
+        assert!(app.soundpad.query.is_empty() && app.soundpad.results.is_empty());
+        library::browse_on_show(&mut app);
+        assert!(!app.soundpad.busy);
+        assert!(command(&mut app, "soundpad.search", json!({"query":""})).is_err());
+        command(&mut app, "soundpad.search", json!({"source":"smotri","query":""})).unwrap();
+        assert!(app.soundpad.busy);
+        assert!(command(&mut app, "soundpad.source", json!({"source":"local"})).is_err());
+        assert_eq!(app.soundpad.inspect()["source"], "smotri");
+    }
+
+    #[test]
+    fn changing_folders_discards_late_search_and_blocks_preview_of_removed_paths() {
+        let mut app = test_app();
+        let stale = app.soundpad.results.clone();
+        app.soundpad.host = Some(Box::new(Spy { events: [Event::Results(Ok((stale, false)))].into(), ..Spy::default() }));
+        app.session.prefs.soundpad.folders = vec![std::env::temp_dir()];
+        command(&mut app, "soundpad.search", json!({"source":"local","query":""})).unwrap();
+        app.session.prefs.soundpad.folders.clear();
+        tick(&mut app, &egui::Context::default());
+        assert!(!app.soundpad.busy && app.soundpad.results.is_empty());
+        assert!(command(&mut app, "soundpad.preview", json!({"index":1})).is_err());
+    }
+
+    #[test]
+    fn favorites_keep_source_and_reject_untrusted_or_myinstants_entries() {
+        let mut app = test_app();
+        for _ in 0..2 {
+            assert_eq!(command(&mut app, "soundpad.favorite", json!({"index":1,"enabled":true})).unwrap(), true);
+        }
+        let saved = filmcraft_engine::autosave::Preferences::from_value(app.session.prefs.to_value());
+        assert_eq!(saved.soundpad.favorites, app.soundpad.results[..1]);
+        assert!(command(&mut app, "soundpad.favorite", json!({"index":2,"enabled":1})).is_err());
+        assert!(command(&mut app, "soundpad.favorite", json!({"url":"https://example.com/"})).is_err());
+        app.soundpad.results[1].source = Source::MyInstants;
+        assert!(command(&mut app, "soundpad.favorite", json!({"index":2})).is_err());
+        assert_eq!(command(&mut app, "soundpad.favorite", json!({"id":"sound-1"})).unwrap(), false);
+        assert!(app.session.prefs.soundpad.favorites.is_empty());
+    }
     #[test]
     fn actual_preview_buttons_replace_then_toggle_playback() {
         let mut app = test_app();
@@ -416,7 +468,7 @@ mod tests {
                 })
                 .textures_delta
                 .clear();
-                for id in ["query", "search", "settings", "provider", "stop", "preview.1", "import.1", "source.1", "previous", "next"] {
+                for id in ["query", "search", "settings", "provider", "stop", "preview.1", "import.1", "source.1", "favorite.1", "previous", "next"] {
                     assert!(app.auto.find(&format!("soundpad.{id}")).is_some(), "missing {id} at {width}");
                 }
                 let mut controls: Vec<egui::Rect> = Vec::new();
@@ -458,7 +510,12 @@ mod tests {
         assert!(!app.soundpad.inspect().to_string().contains("private-token"));
         let before = app.session.project.to_json();
         for (id, p) in [
-            ("soundpad.search", json!({"query":""})),
+            ("soundpad.source", json!({"source":42})),
+            ("soundpad.source", json!({"source":"bad"})),
+            ("soundpad.search", json!({"source":"myinstants","query":""})),
+            ("soundpad.search", json!({"source":"openverse","query":"x".repeat(101)})),
+            ("soundpad.search", json!({"source":"bad","query":"x"})),
+            ("soundpad.search", json!({"query":"x\n"})),
             ("soundpad.search", json!({"query":"x","page":-1})),
             ("soundpad.import", json!({"index":0})),
             ("soundpad.preview", json!({"index":u64::MAX})),

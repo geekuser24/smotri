@@ -168,6 +168,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("app.settings.audioHardware", "Audio Hardware…", ["Edit", "Preferences"], None),
     uic!("app.settings.inserts", "Inserts", ["Edit", "Preferences"], None),
     uic!("app.settings.soundpad", "SoundPad", ["Edit", "Preferences"], None),
+    uic!("soundpad.source", "Switch sound library", [], None),
+    uic!("soundpad.favorite", "Toggle favorite sound", [], None),
     uic!("soundpad.search", "Search sounds", [], None),
     uic!("soundpad.preview", "Preview sound", [], None),
     uic!("soundpad.stop", "Stop sound preview", [], None),

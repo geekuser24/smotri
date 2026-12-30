@@ -581,6 +581,7 @@ impl FilmcraftApp {
         let workspaces =
             session.prefs_path.as_ref().and_then(|p| p.parent()).map(|d| dock::WorkspacePrefs::load(&d.join(dock::WORKSPACES_FILE))).unwrap_or_default();
         let language = i18n::Language::parse(&session.prefs.general.interface_language).unwrap_or_default();
+        let soundpad = soundpad::SoundPad::with_library(&session.prefs.soundpad);
         Self {
             session,
             ui: UiState { language, ..UiState::default() },
@@ -596,7 +597,7 @@ impl FilmcraftApp {
             audio_cleanup: Default::default(),
             beat_edit: None,
             inserts: inserts::Inserts::default(),
-            soundpad: Default::default(),
+            soundpad,
             shorts: Default::default(),
             downloader: downloader::Downloader::default(),
             // Unsaved changes left by a session that died are offered first thing.

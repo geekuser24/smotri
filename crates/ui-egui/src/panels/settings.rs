@@ -1029,7 +1029,11 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 }
             } else if reset && d.page == "soundpad" {
                 app.soundpad.key.clear();
-                d.values["soundpad"] = filmcraft_engine::autosave::Preferences::default().to_value()["soundpad"].clone();
+                // Reset preferences without discarding the user's saved library.
+                let defaults = filmcraft_engine::autosave::Preferences::default().to_value();
+                for key in ["soundpad.source", "soundpad.addToTimeline"] {
+                    put(&mut d.values, key, get(&defaults, key).clone());
+                }
             } else if reset {
                 // this category back to its defaults (OK applies it)
                 let defaults = filmcraft_engine::autosave::Preferences::default().to_value();

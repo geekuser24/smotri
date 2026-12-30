@@ -104,8 +104,8 @@ impl soundpad::Host for Unconfigured {
     fn save_key(&mut self, _: &str) -> Result<(), String> {
         unreachable!()
     }
-    fn search(&mut self, _: &str, _: u32) -> Result<(), String> {
-        panic!("unexpected API call without a token")
+    fn search(&mut self, _: soundpad::Source, _: &str, _: u32, _: &[PathBuf], _: &[soundpad::Sound]) -> Result<(), String> {
+        panic!("unexpected API call without a user query")
     }
     fn download(&mut self, _: &soundpad::Sound, _: PathBuf) -> Result<(), String> {
         unreachable!()
@@ -138,7 +138,13 @@ fn downloader_gif_and_sound_controls() {
     app.soundpad.results = ["Короткий удар", "Удар по металлу", "Удар мяча"]
         .iter()
         .enumerate()
-        .map(|(i, title)| soundpad::Sound { id: i.to_string(), title: title.to_string(), url: String::new() })
+        .map(|(i, title)| soundpad::Sound {
+            id: i.to_string(),
+            title: title.to_string(),
+            url: String::new(),
+            source: soundpad::Source::Smotri,
+            credit: String::new(),
+        })
         .collect();
     app.downloader.url = "https://video.example.org/stream".into();
     app.show_panel(PanelKind::Downloader);
@@ -226,7 +232,10 @@ fn downloader_gif_and_sound_controls() {
     h.state_mut().ui.keys.maximized = Some(PanelKind::SoundPad);
     frames(&mut h, 6);
     shot(&mut h, "sounds");
-    h.state_mut().soundpad.results.clear();
+    click(&mut h, "soundpad.provider");
+    click(&mut h, "soundpad.provider.myinstants");
+    assert_eq!(h.state().soundpad.inspect()["source"], "myinstants");
+    h.state_mut().soundpad.query = "Удар".into();
     h.state_mut().soundpad.host = Some(Box::new(Unconfigured));
     let (url_tx, url_rx) = channel();
     h.state_mut().hooks.open_url = Some(Box::new(move |url| {

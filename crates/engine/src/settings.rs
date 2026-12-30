@@ -11,6 +11,8 @@
 //! validation/migration, and the engine-side helpers that make the values take effect (default
 //! durations, label colours, the media cache, audio output mapping, smart quotes…).
 
+pub mod soundpad;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -1214,7 +1216,25 @@ static CATEGORIES: &[Category] = &[
         ],
     },
     Category { id: "verticalVideos", title: "Vertical Videos", rows: &[] },
-    Category { id: "soundpad", title: "SoundPad", rows: &[b("soundpad.addToTimeline", "Add to timeline after import", true)] },
+    Category {
+        id: "soundpad",
+        title: "SoundPad",
+        rows: &[
+            b("soundpad.addToTimeline", "Add to timeline after import", true),
+            f(
+                "soundpad.source",
+                "Sound library",
+                Kind::Choice(&[
+                    ("smotri", "Smotri Sounds"),
+                    ("myinstants", "MyInstants"),
+                    ("openverse", "Openverse"),
+                    ("local", "My sounds"),
+                    ("favorites", "Favorites"),
+                ]),
+                true,
+            ),
+        ],
+    },
     Category {
         id: "inserts",
         title: "Inserts",
@@ -1561,6 +1581,9 @@ pub fn field(key: &str) -> Option<Field> {
 
 /// Check a value for `key` against the schema (choices, colours). Ranges are clamped later.
 pub fn validate(key: &str, v: &Value) -> std::result::Result<(), String> {
+    if matches!(key, "soundpad.favorites" | "soundpad.folders") {
+        return soundpad::validate(key, v);
+    }
     if key == "jarvis.wakeName" {
         let name = v.as_str().ok_or("Voice name must be text")?;
         if name.len() > 128
@@ -1617,6 +1640,14 @@ pub fn is_unit_key(key: &str) -> bool {
 /// Repair a preferences value in place against the schema: unknown choices and bad colours go back
 /// to their defaults, numbers are clamped to their ranges.
 pub fn sanitize(v: &mut Value, defaults: &Value) {
+    for key in ["soundpad.folders", "soundpad.favorites"] {
+        let ptr = format!("/{}", key.replace('.', "/"));
+        if let Some(slot) = v.pointer_mut(&ptr)
+            && validate(key, slot).is_err()
+        {
+            *slot = json!([]);
+        }
+    }
     if let Some(slot) = v.pointer_mut("/appearance/favoriteThemes")
         && validate("appearance.favoriteThemes", slot).is_err()
     {
@@ -1643,7 +1674,7 @@ pub fn sanitize(v: &mut Value, defaults: &Value) {
             }
             // A malformed flag in an older speech configuration must not reset
             // the entire preferences file, including the selected provider.
-            Kind::Bool if f.key.starts_with("mediaAnalysis.") && !slot.is_boolean() => *slot = def,
+            Kind::Bool if (f.key.starts_with("mediaAnalysis.") || f.key.starts_with("soundpad.")) && !slot.is_boolean() => *slot = def,
             Kind::Int { min, max, .. } => match slot.as_f64().filter(|x| x.is_finite()) {
                 Some(x) => *slot = json!(x.round().clamp(min, max) as u64),
                 None => *slot = def,

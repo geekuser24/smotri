@@ -1,6 +1,10 @@
-//! Bounded MyInstants API transport; no audio assets or credentials are bundled.
+//! Desktop SoundPad: independent remote providers, local libraries and cancellable playback.
+mod library;
+mod providers;
+
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 use filmcraft_ui_egui::i18n;
-use filmcraft_ui_egui::soundpad::{Event, Host, Sound};
+use filmcraft_ui_egui::soundpad::{Event, Host, Sound, Source};
 use std::{
     io::Read,
     path::PathBuf,
@@ -15,6 +19,7 @@ use std::{
 const SERVICE: &str = "Smotri.SoundPad.MyInstants";
 pub struct NativeSoundPad {
     key: String,
+    folders: Vec<PathBuf>,
     search: Option<Receiver<Event>>,
     download: Option<Receiver<Event>>,
     previews: Previews,
@@ -29,7 +34,7 @@ impl NativeSoundPad {
         } else {
             key
         };
-        Self { key, search: None, download: None, previews: Previews::default(), last: None }
+        Self { key, folders: Vec::new(), search: None, download: None, previews: Previews::default(), last: None }
     }
 }
 fn l(ru: &'static str, en: &'static str) -> &'static str {
@@ -42,7 +47,7 @@ fn l(ru: &'static str, en: &'static str) -> &'static str {
 #[derive(Default)]
 struct Previews {
     jobs: Vec<PreviewJob>,
-    pending: Option<Sound>,
+    pending: Option<(Sound, Vec<PathBuf>)>,
     cache: PreviewCache,
 }
 struct PreviewJob {
@@ -59,9 +64,9 @@ impl Previews {
         }
     }
 
-    fn replace(&mut self, sound: &Sound) -> Result<(), String> {
+    fn replace(&mut self, sound: &Sound, roots: &[PathBuf]) -> Result<(), String> {
         self.stop();
-        self.pending = Some(sound.clone());
+        self.pending = Some((sound.clone(), roots.to_vec()));
         self.start_pending()
     }
 
@@ -69,11 +74,11 @@ impl Previews {
         if self.jobs.len() >= 2 {
             return Ok(());
         }
-        let Some(sound) = self.pending.take() else { return Ok(()) };
+        let Some((sound, roots)) = self.pending.take() else { return Ok(()) };
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let cache = self.cache.clone();
-        let event = worker(move || Event::PreviewFinished(play_sound(&sound, &flag, &cache)))?;
+        let event = worker(move || Event::PreviewFinished(play_sound(&sound, &roots, &flag, &cache)))?;
         self.jobs.push(PreviewJob { event: Some(event), cancel });
         Ok(())
     }
@@ -114,16 +119,6 @@ fn agent() -> ureq::Agent {
         .build()
         .into()
 }
-fn error(e: ureq::Error) -> String {
-    match e {
-        ureq::Error::StatusCode(401 | 403) => {
-            l("MyInstants отклонил запрос. Проверьте токен в настройках SoundPad.", "MyInstants denied access. Check the token in SoundPad settings.").into()
-        }
-        ureq::Error::StatusCode(429) => l("MyInstants: лимит запросов. Повторите позже.", "MyInstants: rate limit reached. Try again later.").into(),
-        ureq::Error::StatusCode(c) => format!("MyInstants: HTTP {c}"),
-        _ => l("Не удалось подключиться к MyInstants. Проверьте сеть.", "MyInstants connection failed. Check your network.").into(),
-    }
-}
 fn trusted(url: &str) -> bool {
     if url.len() > 2048 {
         return false;
@@ -132,34 +127,43 @@ fn trusted(url: &str) -> bool {
     let Some(file) = uri.path().strip_prefix("/media/sounds/") else { return false };
     uri.scheme_str() == Some("https")
         && uri.authority().is_some_and(|a| a.as_str() == "www.myinstants.com")
+        && uri.query().is_none()
+        && !url.contains('#')
         && file.len() > 4
         && file.ends_with(".mp3")
         && !file.contains(['/', '\\'])
+        && !file.contains("%25")
+        && !file.contains("%00")
         && !file.to_ascii_lowercase().contains("%2f")
         && !file.to_ascii_lowercase().contains("%5c")
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 200 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
-fn parse(bytes: &[u8]) -> Result<(Vec<Sound>, bool), String> {
-    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "Invalid MyInstants response")?;
-    let rows = v["results"].as_array().ok_or("Missing MyInstants results")?;
-    let results = rows
-        .iter()
-        .take(50)
-        .filter_map(|r| {
-            let id = r["slug"].as_str().filter(|s| valid_id(s))?;
-            let url = r["sound"].as_str().filter(|s| trusted(s))?;
-            let title = r["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id).chars().filter(|c| !c.is_control()).take(200).collect();
-            Some(Sound { id: id.into(), title, url: url.into() })
-        })
-        .collect();
-    Ok((results, v["next"].as_str().is_some_and(|s| !s.is_empty())))
-}
-fn audio(sound: &Sound, cancel: &AtomicBool, cache: &PreviewCache) -> Result<Arc<[u8]>, String> {
-    if !trusted(&sound.url) || !valid_id(&sound.id) {
-        return Err("Invalid MyInstants sound URL".into());
+fn checked_bytes(mut reader: impl Read, cancel: &AtomicBool, max: u64) -> Result<Arc<[u8]>, String> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let n = reader.read(&mut chunk).map_err(|_| l("Чтение звука прервано", "Sound read interrupted"))?;
+        if n == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(n as u64) > max {
+            return Err(l("Аудиофайл слишком большой.", "Audio file too large.").into());
+        }
+        bytes.extend_from_slice(chunk.get(..n).ok_or("Invalid audio chunk")?);
     }
+    if bytes.is_empty() {
+        return Err(l("Пустой аудиофайл", "Empty audio file").into());
+    }
+    Ok(bytes.into())
+}
+
+fn audio(sound: &Sound, cancel: &AtomicBool, cache: &PreviewCache) -> Result<Arc<[u8]>, String> {
+    let ext = providers::remote_extension(sound).ok_or("Invalid sound URL")?;
     if cancel.load(Ordering::Acquire) {
         return Err("Cancelled".into());
     }
@@ -168,34 +172,40 @@ fn audio(sound: &Sound, cancel: &AtomicBool, cache: &PreviewCache) -> Result<Arc
     {
         return Ok(bytes.clone());
     }
-    let mut response = agent().get(&sound.url).call().map_err(error)?;
-    let mut reader = response.body_mut().with_config().limit(20 * 1024 * 1024).reader();
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 16 * 1024];
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err("Cancelled".into());
-        }
-        let count = reader.read(&mut chunk).map_err(|_| l("Загрузка прервана или файл больше 20 МБ", "Sound exceeds 20 MB or download interrupted"))?;
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(chunk.get(..count).ok_or("Invalid audio chunk")?);
+    let mut response = agent().get(&sound.url).call().map_err(|e| providers::error(e, sound.source))?;
+    if response.status() != 200 {
+        return Err("Unexpected sound response".into());
     }
-    if !bytes.starts_with(b"ID3") && !(bytes.first() == Some(&255) && bytes.get(1).is_some_and(|b| b & 0xe0 == 0xe0)) {
-        return Err(l("MyInstants не вернул MP3", "MyInstants did not return MP3 audio").into());
+    let limit = if sound.source == Source::Smotri { MAX_BYTES } else { 20 * 1024 * 1024 };
+    let reader = response.body_mut().with_config().limit(limit + 1).reader();
+    let bytes = checked_bytes(reader, cancel, limit)?;
+    let valid = match ext {
+        "mp3" => bytes.starts_with(b"ID3") || (bytes.first() == Some(&255) && bytes.get(1).is_some_and(|b| b & 0xe0 == 0xe0)),
+        "wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        "m4a" => bytes.get(4..8) == Some(b"ftyp"),
+        _ => false,
+    };
+    if !valid || (sound.source == Source::Smotri && library::digest(&bytes) != sound.id) {
+        return Err(l("Звук повреждён или имеет неожиданный формат.", "Damaged or unexpected sound file.").into());
     }
-    Ok(bytes.into())
+    Ok(bytes)
 }
 
-fn play_sound(sound: &Sound, cancel: &Arc<AtomicBool>, cache: &PreviewCache) -> Result<(), String> {
-    let bytes = audio(sound, cancel, cache)?;
+fn play_sound(sound: &Sound, roots: &[PathBuf], cancel: &Arc<AtomicBool>, cache: &PreviewCache) -> Result<(), String> {
+    let (name, bytes) = if sound.source == Source::Local {
+        let path = library::resolve(sound, roots)?;
+        let file = std::fs::File::open(&path).map_err(|_| l("Не удалось открыть звук", "Cannot open sound file"))?;
+        (sound.url.clone(), checked_bytes(file, cancel, MAX_BYTES)?)
+    } else {
+        let ext = providers::remote_extension(sound).ok_or("Invalid sound URL")?;
+        (format!("preview.{ext}"), audio(sound, cancel, cache)?)
+    };
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
     let pool = filmcraft_engine::media_pool::MediaPool::default();
     let decode_error = |e| format!("{}: {e}", l("Не удалось прочитать звук", "Cannot decode sound"));
-    let source = pool.open_bytes("preview.mp3", bytes.clone()).map_err(decode_error)?;
+    let source = pool.open_bytes(&name, bytes.clone()).map_err(decode_error)?;
     let frames = (source.info().duration.0 as i128 * 24000 / filmcraft_time::TICKS_PER_SECOND as i128).clamp(0, 24000 * 60) as usize;
     if frames == 0 {
         return Err(l("В файле нет звука", "Sound contains no audio").into());
@@ -223,8 +233,10 @@ fn play_sound(sound: &Sound, cancel: &Arc<AtomicBool>, cache: &PreviewCache) -> 
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
-    // Reuse only the last successfully decoded original MP3, never the truncated preview.
-    *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((sound.url.clone(), bytes));
+    // Never cache local files. A user can edit them, or remove a folder during playback.
+    if sound.source != Source::Local {
+        *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((sound.url.clone(), bytes));
+    }
     crate::jarvis_reply::play(mono, cancel)
 }
 
@@ -281,54 +293,63 @@ impl Host for NativeSoundPad {
     fn search_wait(&self) -> Option<Duration> {
         Duration::from_secs(7).checked_sub(self.last?.elapsed()).filter(|wait| !wait.is_zero())
     }
-    fn search(&mut self, query: &str, page: u32) -> Result<(), String> {
+    fn search(&mut self, source: Source, query: &str, page: u32, folders: &[PathBuf], favorites: &[Sound]) -> Result<(), String> {
         if self.search.is_some() {
             return Err("Search already running".into());
         }
-        if query.trim().is_empty() || query.chars().count() > 100 || !(1..=1000).contains(&page) {
+        if query.chars().count() > 100
+            || query.chars().any(char::is_control)
+            || !(1..=1000).contains(&page)
+            || (matches!(source, Source::MyInstants | Source::Openverse) && query.trim().is_empty())
+            || folders.len() > 32
+            || favorites.len() > 500
+        {
             return Err("Invalid search parameters".into());
         }
-        if !self.configured() {
-            return Err(
-                l("Для поиска нужен токен MyInstants. Откройте настройки SoundPad.", "Search requires a MyInstants token. Open SoundPad settings.").into()
-            );
-        }
-        if let Some(wait) = self.search_wait() {
+        if source == Source::MyInstants
+            && let Some(wait) = self.search_wait()
+        {
             return Err(format!("MyInstants: {} {} {}", l("повторите через", "try again in"), wait.as_secs() + 1, l("с", "s")));
         }
-        let query = query.to_owned();
-        let key = self.key.clone();
-        self.search = Some(worker(move || {
-            Event::Results((|| {
-                let agent = agent();
-                let req = agent
-                    .get("https://www.myinstants.com/api/v1/instants/")
-                    .query("name", query)
-                    .query("page", page.to_string())
-                    .query("format", "json")
-                    .header("Authorization", format!("Token {key}"));
-                let mut res = req.call().map_err(error)?;
-                let bytes = res.body_mut().with_config().limit(1024 * 1024).read_to_vec().map_err(|_| "MyInstants response too large")?;
-                parse(&bytes)
-            })())
-        })?);
-        self.last = Some(Instant::now());
+        let query = query.trim().to_owned();
+        self.folders.clear();
+        let receiver = if matches!(source, Source::Favorites | Source::Local) {
+            self.folders = folders.to_vec();
+            let folders = self.folders.clone();
+            let favorites = if source == Source::Favorites { favorites.to_vec() } else { Vec::new() };
+            worker(move || Event::Results(library::search(source, &query, page, &folders, &favorites)))?
+        } else {
+            let key = if source == Source::MyInstants { self.key.clone() } else { String::new() };
+            worker(move || Event::Results(providers::search(source, &query, page, &key)))?
+        };
+        self.search = Some(receiver);
+        if source == Source::MyInstants {
+            self.last = Some(Instant::now())
+        }
         Ok(())
     }
     fn download(&mut self, sound: &Sound, folder: PathBuf) -> Result<(), String> {
         if self.download.is_some() {
             return Err("Download already running".into());
         }
-        if !trusted(&sound.url) || !valid_id(&sound.id) {
-            return Err("Invalid sound".into());
-        }
         let sound = sound.clone();
+        let folders = self.folders.clone();
         let cache = self.previews.cache.clone();
         self.download = Some(worker(move || {
             Event::Downloaded((|| {
+                if sound.source == Source::Local {
+                    return library::resolve(&sound, &folders);
+                }
+                let ext = providers::remote_extension(&sound).ok_or("Invalid sound URL")?;
                 let bytes = audio(&sound, &AtomicBool::new(false), &cache)?;
                 std::fs::create_dir_all(&folder).map_err(|_| "Cannot create SoundPad folder")?;
-                let path = folder.join(format!("MyInstants-{}-{}.mp3", sound.id, chrono::Utc::now().timestamp_millis()));
+                let provider = match sound.source {
+                    Source::Smotri => "Smotri",
+                    Source::Openverse => "Openverse",
+                    _ => "MyInstants",
+                };
+                let title: String = sound.title.chars().take(32).map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+                let path = folder.join(format!("{provider}-{title}-{}.{}", chrono::Utc::now().timestamp_millis(), ext));
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_| "Cannot create sound file")?;
                 if file.write_all(&bytes).and_then(|_| file.sync_all()).is_err() {
@@ -342,10 +363,10 @@ impl Host for NativeSoundPad {
         Ok(())
     }
     fn preview(&mut self, sound: &Sound) -> Result<(), String> {
-        if !trusted(&sound.url) || !valid_id(&sound.id) {
+        if sound.source != Source::Local && providers::remote_extension(sound).is_none() {
             return Err("Invalid sound".into());
         }
-        self.previews.replace(sound)
+        self.previews.replace(sound, &self.folders)
     }
     fn stop(&mut self) {
         self.previews.stop();
@@ -357,6 +378,9 @@ impl Host for NativeSoundPad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(data: &[u8]) -> Result<(Vec<Sound>, bool), String> {
+        providers::parse(data, Source::MyInstants, 1)
+    }
     #[test]
     fn rejects_hostile_inputs() {
         for u in [
@@ -405,9 +429,9 @@ mod tests {
         let mut previews = Previews::default();
         previews.jobs.extend([first, second]);
         for id in ["third", "fourth"] {
-            previews.replace(&Sound { id: id.into(), title: id.into(), url: String::new() }).unwrap();
+            previews.replace(&Sound { source: Source::MyInstants, credit: String::new(), id: id.into(), title: id.into(), url: String::new() }, &[]).unwrap();
             assert!(previews.jobs.iter().all(|job| job.cancel.load(Ordering::Acquire)));
-            assert_eq!(previews.pending.as_ref().unwrap().id, id);
+            assert_eq!(previews.pending.as_ref().unwrap().0.id, id);
         }
         previews.stop();
         drop((tx, other_tx));
@@ -419,15 +443,21 @@ mod tests {
     #[ignore = "Requires default output device and SMOTRI_SILENT_MP3 pointing to a 1.4 second silent MP3 fixture"]
     fn switch_cached_previews_on_device() {
         let bytes = std::fs::read(std::env::var_os("SMOTRI_SILENT_MP3").unwrap()).unwrap();
-        let mut sound = Sound { id: "first".into(), title: "Test".into(), url: "https://www.myinstants.com/media/sounds/fixture.mp3".into() };
+        let mut sound = Sound {
+            source: Source::MyInstants,
+            credit: String::new(),
+            id: "first".into(),
+            title: "Test".into(),
+            url: "https://www.myinstants.com/media/sounds/fixture.mp3".into(),
+        };
         let mut previews = Previews::default();
         *previews.cache.lock().unwrap() = Some((sound.url.clone(), bytes.into()));
-        previews.replace(&sound).unwrap();
+        previews.replace(&sound, &[]).unwrap();
         let first = previews.jobs.first().unwrap().cancel.clone();
         std::thread::sleep(Duration::from_millis(400));
         assert!(previews.poll().is_none());
         sound.id = "second".into();
-        previews.replace(&sound).unwrap();
+        previews.replace(&sound, &[]).unwrap();
         assert!(first.load(Ordering::Acquire));
         let start = Instant::now();
         let mut completions = 0;
@@ -443,12 +473,46 @@ mod tests {
     }
 
     #[test]
-    fn missing_token_does_not_send_query_or_use_search_quota() {
-        let mut host = NativeSoundPad { key: String::new(), search: None, download: None, previews: Previews::default(), last: None };
-        let message = host.search("private test query", 1).unwrap_err();
-        assert!(message.contains("SoundPad") && !message.contains("private test query"));
+    fn invalid_queries_never_use_network_and_offline_sources_need_no_token() {
+        let mut host = NativeSoundPad { key: String::new(), folders: vec![], search: None, download: None, previews: Previews::default(), last: None };
+        for src in [Source::MyInstants, Source::Openverse] {
+            assert!(host.search(src, "", 1, &[], &[]).is_err());
+            assert!(host.search(src, "hello", u32::MAX, &[], &[]).is_err());
+            assert!(host.search(src, "hello\n", 1, &[], &[]).is_err());
+        }
         assert!(host.search.is_none() && host.last.is_none());
-        assert!(error(ureq::Error::StatusCode(401)).contains("SoundPad"));
+        assert!(host.search(Source::Favorites, "", 1, &[], &[]).is_ok());
+        assert!(host.last.is_none());
+        assert!(providers::error(ureq::Error::StatusCode(401), Source::MyInstants).contains("SoundPad"));
+    }
+    #[test]
+    fn bounded_audio_read_honors_cancel_and_actual_limit() {
+        let cancel = AtomicBool::new(false);
+        assert!(checked_bytes(&b"abc"[..], &cancel, 3).is_ok());
+        assert!(checked_bytes(&b"abcd"[..], &cancel, 3).is_err());
+        assert!(checked_bytes(&b""[..], &cancel, 3).is_err());
+        cancel.store(true, Ordering::Release);
+        assert!(checked_bytes(&b"a"[..], &cancel, 3).is_err());
+    }
+    #[test]
+    #[ignore = "Live keyless sound catalog and audio decode"]
+    fn keyless_catalog() {
+        let mut sources = vec![(Source::Smotri, "")];
+        if std::env::var_os("SMOTRI_TEST_OPENVERSE").is_some() {
+            sources.push((Source::Openverse, "knock"))
+        }
+        for (src, q) in sources {
+            let (rows, more) = providers::search(src, q, 1, "").unwrap();
+            println!("{src:?}: {} sounds next={more}", rows.len());
+            let sound = rows.iter().find(|r| src == Source::Smotri || r.title.to_lowercase().contains("knock")).unwrap();
+            let data = audio(sound, &AtomicBool::new(false), &PreviewCache::default()).unwrap();
+            let pool = filmcraft_engine::media_pool::MediaPool::default();
+            let name = format!("test.{}", providers::remote_extension(sound).unwrap());
+            let media = pool.open_bytes(&name, data).unwrap();
+            assert!(media.info().duration.0 > 0);
+            let audio = media.audio(0, 480, 24000).unwrap();
+            assert!(!audio.channels.is_empty());
+        }
     }
 
     #[test]

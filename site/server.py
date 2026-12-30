@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 import httpx
 import bot_auth
+import soundpad
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +21,7 @@ from PIL import Image, UnidentifiedImageError
 ROOT = Path(__file__).parent
 CONFIG = Path(os.environ.get('SMOTRI_CONFIG', '/etc/smotri/config.json'))
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(soundpad.router)
 Image.MAX_IMAGE_PIXELS = 24_000_000
 
 def config():

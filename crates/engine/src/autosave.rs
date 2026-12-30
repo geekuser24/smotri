@@ -164,7 +164,7 @@ pub struct Preferences {
     pub jarvis: settings::JarvisPrefs,
     pub inserts: settings::InsertsPrefs,
     pub clipboard: settings::InsertsPrefs,
-    pub soundpad: settings::InsertsPrefs,
+    pub soundpad: settings::soundpad::SoundPadPrefs,
     pub downloader: settings::DownloaderPrefs,
     pub appearance: settings::AppearancePrefs,
     pub audio: AudioPrefs,

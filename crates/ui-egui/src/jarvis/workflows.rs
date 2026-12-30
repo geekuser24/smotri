@@ -129,6 +129,28 @@ pub(super) fn parse(s: &str) -> Option<Intent> {
         let n = ordinal(rest).filter(|n| (1..=100).contains(n))?;
         return Some(Intent { id: "jarvis.shortsSource", params: json!({"index":n}) });
     }
+    let library = match s {
+        "открой смотри саундс" | "звуки смотри" | "open smotri sounds" => Some("smotri"),
+        "открой мои звуки" | "мои звуки" | "open my sounds" => Some("local"),
+        "открой избранные звуки" | "избранные звуки" | "open favorite sounds" => Some("favorites"),
+        "открой май инстантс" | "открой myinstants" | "open myinstants" | "open my instants" => Some("myinstants"),
+        "открой опенверс" | "открой openverse" | "open openverse" | "open open verse" => Some("openverse"),
+        _ => None,
+    };
+    if let Some(source) = library {
+        return Some(Intent { id: "soundpad.source", params: json!({"source":source}) });
+    }
+    for (prefix, enabled) in [("в избранное звук ", true), ("убери из избранного звук ", false), ("favorite sound ", true), ("unfavorite sound ", false)]
+    {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let n = ordinal(rest).filter(|n| (1..=50).contains(n))?;
+            return Some(Intent { id: "soundpad.favorite", params: json!({"index":n,"enabled":enabled}) });
+        }
+    }
+    if let Some(rest) = s.strip_prefix("добавь звук ").and_then(|s| s.strip_suffix(" в избранное")) {
+        let n = ordinal(rest).filter(|n| (1..=50).contains(n))?;
+        return Some(Intent { id: "soundpad.favorite", params: json!({"index":n,"enabled":true}) });
+    }
     for (prefix, id) in [
         ("найди звук ", "soundpad.search"),
         ("найти звук ", "soundpad.search"),
@@ -347,7 +369,7 @@ pub(super) fn execute(app: &mut crate::FilmcraftApp, id: &str, p: &serde_json::V
             } else {
                 page.saturating_sub(1).max(1)
             };
-            crate::soundpad::command(app, "soundpad.search", json!({"query":state["query"],"page":page}))
+            crate::soundpad::command(app, "soundpad.search", json!({"query":state["searched"],"page":page}))
         }
         "jarvis.shortsSource" => {
             let i = index(p)?;
@@ -453,6 +475,10 @@ mod tests {
     fn workflow_variants_are_bounded() {
         for (s, id) in [
             ("найди звук удар", "soundpad.search"),
+            ("открой мои звуки", "soundpad.source"),
+            ("open favorite sounds", "soundpad.source"),
+            ("добавь звук второй в избранное", "soundpad.favorite"),
+            ("unfavorite sound 1", "soundpad.favorite"),
             ("play sound second", "soundpad.preview"),
             ("добавь звук три на таймлайн", "soundpad.import"),
             ("выбери шортс второй", "jarvis.shortsSelect"),
